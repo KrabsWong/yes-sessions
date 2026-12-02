@@ -25,6 +25,7 @@ pub(crate) struct LargeMessage {
     pub id: usize,
     pub source: SharedString,
     pub language: Language,
+    pub header_key: Option<&'static str>,
 }
 
 impl RenderOnce for LargeMessage {
@@ -57,7 +58,10 @@ impl RenderOnce for LargeMessage {
                     .py_1()
                     .bg(cx.theme().muted)
                     .text_color(cx.theme().muted_foreground)
-                    .child(tr(self.language, "message.largeText")),
+                    .child(tr(
+                        self.language,
+                        self.header_key.unwrap_or("message.largeText"),
+                    )),
             )
             .child(
                 Editor::new(&editor)
@@ -91,6 +95,7 @@ mod tests {
                 id: 0,
                 source: self.source.clone(),
                 language: Language::En,
+                header_key: None,
             }
         }
     }

@@ -34,6 +34,60 @@ pub struct ConversationOptions {
 struct IndexedMessage {
     index: usize,
     message: Arc<SessionMessage>,
+    formatted_json: Option<SharedString>,
+}
+
+impl IndexedMessage {
+    fn new(index: usize, message: Arc<SessionMessage>) -> Self {
+        let formatted_json = format_json_response(&message);
+        Self {
+            index,
+            message,
+            formatted_json,
+        }
+    }
+
+    fn plain(index: usize, message: Arc<SessionMessage>) -> Self {
+        Self {
+            index,
+            message,
+            formatted_json: None,
+        }
+    }
+}
+
+fn format_json_response(message: &SessionMessage) -> Option<SharedString> {
+    const MAX_JSON_PARSE_BYTES: usize = 512 * 1024;
+    if message.message_type != MessageType::Assistant {
+        return None;
+    }
+    let trimmed = message.content.as_deref()?.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_JSON_PARSE_BYTES {
+        return None;
+    }
+    let is_json_container = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+    if !is_json_container {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    serde_json::to_string_pretty(&value).ok().map(Into::into)
+}
+
+fn fenced_json(pretty: &str) -> String {
+    let longest = pretty.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}json\n{pretty}\n{fence}")
+}
+
+fn needs_virtual_json(pretty: &str) -> bool {
+    pretty.len() > 8 * 1024
+        || pretty
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .take(80)
+            .count()
+            == 80
 }
 
 #[derive(Clone, Default)]
@@ -117,10 +171,7 @@ pub(crate) fn export_tool_pairs(
 ) -> Vec<(Option<usize>, Option<usize>)> {
     let items = indices
         .iter()
-        .map(|&index| IndexedMessage {
-            index,
-            message: messages[index].clone().into(),
-        })
+        .map(|&index| IndexedMessage::plain(index, messages[index].clone().into()))
         .collect::<Vec<_>>();
     pair_tool_messages(&items)
         .into_iter()
@@ -249,10 +300,7 @@ fn build_turns(messages: &[SessionMessage], provider: AppType) -> Vec<Conversati
     let mut current: Option<ConversationTurn> = None;
 
     for (index, message) in messages.iter().cloned().enumerate() {
-        let item = IndexedMessage {
-            index,
-            message: message.into(),
-        };
+        let item = IndexedMessage::new(index, message.into());
         match item.message.message_type {
             MessageType::User => {
                 if let Some(turn) = current.take().filter(|turn| !turn.messages.is_empty()) {
@@ -1176,6 +1224,7 @@ fn tool_color(tool_type: ToolType, cx: &App) -> Hsla {
 
 fn message_content(
     item: &IndexedMessage,
+    language: Language,
     mermaid_views: &HashMap<(usize, usize), Entity<MermaidDiagram>>,
     cx: &App,
 ) -> AnyElement {
@@ -1187,6 +1236,28 @@ fn message_content(
     else {
         return div().into_any_element();
     };
+    if let Some(pretty) = item.formatted_json.as_ref() {
+        if needs_virtual_json(pretty.as_ref()) {
+            return crate::large_message::LargeMessage {
+                id: item.index,
+                source: pretty.clone(),
+                language,
+                header_key: Some("message.largeJson"),
+            }
+            .into_any_element();
+        }
+        return conversation_markdown(("json-body", item.index), fenced_json(pretty.as_ref()), cx)
+            .into_any_element();
+    }
+    if crate::large_message::needs_virtual_text(&content) {
+        return crate::large_message::LargeMessage {
+            id: item.index,
+            source: content.into(),
+            language,
+            header_key: None,
+        }
+        .into_any_element();
+    }
     message_content_text(&content, item.index, "body", 0, mermaid_views, cx)
 }
 
@@ -1252,7 +1323,7 @@ fn assistant_content(
 ) -> AnyElement {
     use yes_core::claude_xml::{ClaudeXmlSegment, parse_claude_xml};
     if options.provider != AppType::Claude {
-        return message_content(item, mermaid_views, cx);
+        return message_content(item, options.language, mermaid_views, cx);
     }
     let segments = parse_claude_xml(item.message.content.as_deref().unwrap_or_default());
     let card_indices: Vec<_> = segments
@@ -1261,7 +1332,7 @@ fn assistant_content(
         .filter_map(|(i, segment)| (!matches!(segment, ClaudeXmlSegment::Text(_))).then_some(i))
         .collect();
     if card_indices.is_empty() {
-        return message_content(item, mermaid_views, cx);
+        return message_content(item, options.language, mermaid_views, cx);
     }
     let message_index = item.index;
     let mut body = div().v_flex().w_full().min_w_0().gap_2();
@@ -1540,7 +1611,7 @@ fn render_system(item: &IndexedMessage, options: ConversationOptions, cx: &App) 
                         language: options.language,
                     })
                 })
-                .child(message_content(item, &HashMap::new(), cx)),
+                .child(message_content(item, options.language, &HashMap::new(), cx)),
         )
         .child(
             hover_actions(format!("message-actions-{}", item.index))
@@ -2795,10 +2866,11 @@ fn render_user(
                     id: item.index,
                     source: item.message.content.clone().unwrap_or_default().into(),
                     language: options.language,
+                    header_key: None,
                 }
                 .into_any_element()
             } else {
-                message_content(item, mermaid_views, cx)
+                message_content(item, options.language, mermaid_views, cx)
             },
         );
     let bubble = bubble.when(item.message.metadata.contains_key("user_context"), |view| {
@@ -3773,10 +3845,7 @@ mod tests {
         let mut message = SessionMessage::text(message_type, "2026-09-04T12:00:00Z", "payload");
         message.tool_name = Some(name.to_owned());
         message.call_id = Some(call_id.to_owned());
-        IndexedMessage {
-            index,
-            message: message.into(),
-        }
+        IndexedMessage::plain(index, message.into())
     }
 
     #[test]
@@ -3916,10 +3985,7 @@ mod tests {
             let items = messages
                 .into_iter()
                 .enumerate()
-                .map(|(index, message)| IndexedMessage {
-                    index,
-                    message: message.into(),
-                })
+                .map(|(index, message)| IndexedMessage::plain(index, message.into()))
                 .collect::<Vec<_>>();
             assert!(super::activity_keys(&items, false).is_empty());
             attachment.message_type = MessageType::User;
@@ -4144,10 +4210,7 @@ mod tests {
             div().w_full().child(render_user(
                 0,
                 self.owner.downgrade(),
-                &IndexedMessage {
-                    index: 0,
-                    message: Arc::new(message),
-                },
+                &IndexedMessage::plain(0, Arc::new(message)),
                 options,
                 &Default::default(),
                 cx,
@@ -4297,24 +4360,19 @@ mod tests {
                 chat_bubbles: true,
                 collapse_tool_blocks: true,
             };
-            let user = super::IndexedMessage {
-                index: 0,
-                message: yes_core::SessionMessage::text(
-                    MessageType::User,
-                    "",
-                    "Only this question",
-                )
-                .into(),
-            };
-            let assistant = super::IndexedMessage {
-                index: 1,
-                message: yes_core::SessionMessage::text(
+            let user = super::IndexedMessage::plain(
+                0,
+                yes_core::SessionMessage::text(MessageType::User, "", "Only this question").into(),
+            );
+            let assistant = super::IndexedMessage::new(
+                1,
+                yes_core::SessionMessage::text(
                     MessageType::Assistant,
                     "",
                     "**Answer**\n```rust\nlet x = 1;\n```",
                 )
                 .into(),
-            };
+            );
             let mut items = vec![assistant];
             for i in 0..3 {
                 let mut call = tool_message(
@@ -4845,5 +4903,67 @@ mod tests {
         assert!(rows.contains(&("options".into(), "{\"depth\":2}".into())));
         assert!(rows.contains(&("path".into(), "/tmp/example.rs".into())));
         assert!(rows.contains(&("value".into(), "null".into())));
+    }
+
+    #[test]
+    fn assistant_json_responses_are_formatted_with_size_guard() {
+        let compact = r#"{"status":"complete","sources":[{"title":"a"}]}"#;
+        let assistant_json = SessionMessage::text(MessageType::Assistant, "", compact);
+        let formatted = super::format_json_response(&assistant_json).unwrap();
+        assert!(formatted.contains("{\n  \"status\": \"complete\""));
+        assert!(!crate::large_message::needs_virtual_text(&formatted));
+
+        let user_json = SessionMessage::text(MessageType::User, "", compact);
+        assert!(super::format_json_response(&user_json).is_none());
+
+        let prose = SessionMessage::text(MessageType::Assistant, "", "Here is {\"a\":1}");
+        assert!(super::format_json_response(&prose).is_none());
+
+        let oversized = format!(r#"{{"blob":"{}"}}"#, "a".repeat(512 * 1024));
+        let oversized_msg = SessionMessage::text(MessageType::Assistant, "", oversized);
+        assert!(super::format_json_response(&oversized_msg).is_none());
+        assert!(crate::large_message::needs_virtual_text(
+            oversized_msg.content.as_deref().unwrap()
+        ));
+
+        let fenced = super::fenced_json("{\n  \"code\": \"```md\"\n}");
+        assert!(fenced.starts_with("````json\n"));
+        assert!(fenced.ends_with("\n````"));
+    }
+
+    #[gpui_kit::test]
+    fn large_json_response_uses_bounded_virtual_view(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let items = (0..150)
+            .map(|index| json!({ "id": index, "url": format!("https://example.com/{index}") }))
+            .collect::<Vec<_>>();
+        let payload =
+            serde_json::to_string(&json!({ "status": "partial", "sources": items })).unwrap();
+        let message = SessionMessage::text(MessageType::Assistant, "2026-12-02T12:00:00Z", payload);
+        let item = super::IndexedMessage::new(0, Arc::new(message));
+        assert!(
+            item.formatted_json
+                .as_deref()
+                .is_some_and(super::needs_virtual_json)
+        );
+
+        struct JsonView {
+            item: super::IndexedMessage,
+        }
+        impl Render for JsonView {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(720.)).child(super::message_content(
+                    &self.item,
+                    yes_core::Language::En,
+                    &std::collections::HashMap::new(),
+                    cx,
+                ))
+            }
+        }
+
+        let (view, visual) = cx.add_window_view(|_, _| JsonView { item });
+        let bounds = visual.debug_bounds("large-message").unwrap();
+        assert!(bounds.size.height < px(450.));
+        drop(view);
     }
 }

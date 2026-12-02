@@ -426,22 +426,56 @@ impl OpenCodeProvider {
     }
 
     fn v2_messages(connection: &Connection, session_id: &str) -> Result<Vec<SessionMessage>> {
+        let has_parts = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_part')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        let mut parts_statement = has_parts
+            .then(|| {
+                connection.prepare(
+                    "SELECT data FROM session_part WHERE session_id = ?1 AND message_id = ?2 ORDER BY ordinal ASC",
+                )
+            })
+            .transpose()?;
         let mut statement = connection.prepare(
-            "SELECT type, time_created, data FROM session_message WHERE session_id = ?1 ORDER BY seq ASC"
+            "SELECT id, type, time_created, data FROM session_message WHERE session_id = ?1 ORDER BY seq ASC",
         )?;
         let rows = statement.query_map([session_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
             ))
         })?;
         let mut messages = Vec::new();
         let mut model = None;
         for row in rows {
-            let (kind, timestamp, source) = row?;
-            let data: Value = serde_json::from_str(&source)?;
+            let (message_id, kind, timestamp, source) = row?;
+            let mut data: Value = serde_json::from_str(&source)?;
             model = Self::model_name(data.get("model")).or(model);
+            if let Some(parts_statement) = parts_statement.as_mut() {
+                let has_inline_content = data
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|content| !content.is_empty());
+                if !has_inline_content {
+                    let part_rows = parts_statement
+                        .query_map(params![session_id, message_id], |row| {
+                            row.get::<_, String>(0)
+                        })?;
+                    let parts = part_rows
+                        .filter_map(Result::ok)
+                        .filter_map(|part_source| serde_json::from_str(&part_source).ok())
+                        .collect::<Vec<Value>>();
+                    if !parts.is_empty()
+                        && let Some(object) = data.as_object_mut()
+                    {
+                        object.insert("content".into(), Value::Array(parts));
+                    }
+                }
+            }
             messages.extend(Self::parse_v2_message(
                 &kind,
                 &data,
@@ -934,5 +968,59 @@ mod tests {
         );
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].attachments.len(), 1);
+    }
+
+    #[test]
+    fn v2_reads_externalized_session_parts() {
+        let path =
+            std::env::temp_dir().join(format!("yes-opencode-v2-parts-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                r#"
+            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER, parent_id TEXT);
+            CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+            CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+            INSERT INTO session_v2 VALUES ('ses-1', '/tmp', 'External parts', 1, 2, NULL, NULL);
+            INSERT INTO session_message VALUES
+                ('msg-user', 'ses-1', 'user', 1, 10, '{"text":"Hello"}'),
+                ('msg-step', 'ses-1', 'assistant', 2, 20, '{"model":{"id":"deepseek-v4.1-flash"},"content":[],"tokens":{"input":100,"output":20,"reasoning":5,"cache":{"read":50,"write":0}}}'),
+                ('msg-final', 'ses-1', 'assistant', 3, 30, '{"model":{"id":"deepseek-v4.1-flash"},"content":[],"tokens":{"input":200,"output":30,"reasoning":0,"cache":{"read":0,"write":0}}}');
+            INSERT INTO session_part VALUES
+                ('msg-step', 'ses-1', 1, 'tool', 'call-1', 22, 23, '{"type":"tool","id":"call-1","name":"read","state":{"status":"completed","input":{"path":"a.txt"},"content":[{"type":"text","text":"file body"}]}}'),
+                ('msg-step', 'ses-1', 0, 'reasoning', NULL, 21, 21, '{"type":"reasoning","text":"Need to read"}'),
+                ('msg-final', 'ses-1', 0, 'reasoning', NULL, 31, 31, '{"type":"reasoning","text":"Done thinking"}'),
+                ('msg-final', 'ses-1', 1, 'text', NULL, 32, 32, '{"type":"text","text":"Final answer"}');
+        "#,
+            )
+            .unwrap();
+        let provider = OpenCodeProvider::with_database_path(path.clone());
+        let detail = provider.session_detail("ses-1").unwrap().unwrap();
+        assert_eq!(detail.messages.len(), 3);
+        assert_eq!(detail.messages[0].message_type, MessageType::User);
+        assert_eq!(detail.messages[0].content.as_deref(), Some("Hello"));
+        assert_eq!(detail.messages[1].message_type, MessageType::ToolUse);
+        assert_eq!(
+            detail.messages[1].reasoning_content.as_deref(),
+            Some("Need to read")
+        );
+        assert_eq!(detail.messages[1].tool_name.as_deref(), Some("read"));
+        assert_eq!(
+            detail.messages[1]
+                .tool_output
+                .as_ref()
+                .and_then(|out| out.output.as_deref()),
+            Some("file body")
+        );
+        assert_eq!(detail.messages[2].message_type, MessageType::Assistant);
+        assert_eq!(
+            detail.messages[2].reasoning_content.as_deref(),
+            Some("Done thinking")
+        );
+        assert_eq!(detail.messages[2].content.as_deref(), Some("Final answer"));
+        assert_eq!(detail.session.last_message, "Final answer");
+        drop(connection);
+        std::fs::remove_file(path).unwrap();
     }
 }
