@@ -49,7 +49,7 @@ fn main() -> anyhow::Result<()> {
         let started = Instant::now();
         cx.simulate_event(
             window,
-            ScrollWheelEvent {
+            ScrollEvent {
                 position: point(px(850.), px(420.)),
                 delta: ScrollDelta::Pixels(point(px(0.), px(-400.))),
                 touch_phase: TouchPhase::Moved,

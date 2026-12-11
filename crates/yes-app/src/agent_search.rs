@@ -1253,6 +1253,7 @@ mod tests {
                 kind: yes_core::model::SessionKind::Main,
                 parent_session_id: None,
                 agent_type: None,
+                archived: false,
             },
             messages: vec![
                 SessionMessage::text(MessageType::User, "", "A different message"),

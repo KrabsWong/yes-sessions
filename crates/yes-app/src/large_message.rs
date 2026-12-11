@@ -77,7 +77,7 @@ impl RenderOnce for LargeMessage {
 mod tests {
     use super::*;
     use gpui_kit::{
-        Context, Render, ScrollDelta, ScrollWheelEvent, TouchPhase, VisualTestContext, point, size,
+        Context, Render, ScrollDelta, ScrollEvent, TouchPhase, VisualTestContext, point, size,
     };
     #[test]
     fn limits_large_lines_and_many_short_lines() {
@@ -121,11 +121,12 @@ mod tests {
         let bounds = visual.debug_bounds("large-message").unwrap();
         assert!(bounds.size.height <= px(500.));
         for _ in 0..20 {
-            visual.simulate_event(ScrollWheelEvent {
+            visual.simulate_event(ScrollEvent {
                 position: bounds.center(),
                 delta: ScrollDelta::Pixels(point(px(0.), px(-1800.))),
                 modifiers: Default::default(),
                 touch_phase: TouchPhase::Moved,
+                source: Default::default(),
             });
             visual.run_until_parked();
         }

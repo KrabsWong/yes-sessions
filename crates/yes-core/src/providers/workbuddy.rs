@@ -125,6 +125,7 @@ impl SessionProvider for WorkBuddyProvider {
                 kind: SessionKind::Main,
                 parent_session_id: None,
                 agent_type: None,
+                archived: false,
             };
             // Derive the subagent folder from the checked file, never from a database path.
             let children = path.with_extension("").join("subagents");

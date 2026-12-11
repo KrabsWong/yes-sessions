@@ -467,6 +467,7 @@ mod ui_tests {
                 kind: yes_core::model::SessionKind::Main,
                 parent_session_id: None,
                 agent_type: None,
+                archived: false,
             };
             app.detail = Some(Arc::new(SessionDetail {
                 subtree_usage: None,
@@ -581,9 +582,10 @@ mod ui_tests {
         let result = visual.debug_bounds("search-result-0").unwrap();
         visual.simulate_click(result.center(), Default::default());
         let landing = visual.debug_bounds("search-landing-1").unwrap();
+        let viewport = visual.debug_bounds("conversation-viewport").unwrap();
         assert!(
-            landing.top() >= px(0.) && landing.top() < px(650.),
-            "{landing:?}"
+            landing.top() >= viewport.top() && landing.bottom() <= viewport.bottom(),
+            "{landing:?} {viewport:?}"
         );
         visual.simulate_keystrokes("cmd-f");
         app.update(cx, |app, cx| {

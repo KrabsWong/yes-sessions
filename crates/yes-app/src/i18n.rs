@@ -476,6 +476,7 @@ pub fn tr(language: Language, key: &str) -> &'static str {
         (Language::Zh, "sessions.work") => "工作目录",
         (Language::Zh, "sessions.resume") => "恢复会话",
         (Language::Zh, "sessions.subAgent") => "子 Agent",
+        (Language::Zh, "sessions.archived") => "已归档",
         (Language::Zh, "sessions.open") => "打开",
         (Language::Zh, "sessions.subAgentDefaultDesc") => "子 Agent 任务",
         (Language::Zh, "sessions.task") => "任务",
@@ -530,6 +531,10 @@ pub fn tr(language: Language, key: &str) -> &'static str {
         (Language::Zh, "settings.defaultAppDescription") => "启动时默认展示的会话来源",
         (Language::Zh, "settings.showThinking") => "显示思考内容",
         (Language::Zh, "settings.showThinkingDescription") => "在回复中显示可折叠的思考过程",
+        (Language::Zh, "settings.includeArchivedSessions") => "包含已归档会话",
+        (Language::Zh, "settings.includeArchivedSessionsDescription") => {
+            "在 OpenCode 会话列表中显示已归档的会话，并用「已归档」标记区分。"
+        }
         (Language::Zh, "settings.collapseBash") => "默认折叠 Bash",
         (Language::Zh, "settings.collapseBashDescription") => "默认收起工具调用的输入和输出",
         (Language::Zh, "settings.titleMarquee") => "标题滚动",
@@ -576,6 +581,7 @@ pub fn tr(language: Language, key: &str) -> &'static str {
         (_, "sessions.work") => "Work",
         (_, "sessions.resume") => "Resume",
         (_, "sessions.subAgent") => "Sub-agent",
+        (_, "sessions.archived") => "Archived",
         (_, "sessions.open") => "Open",
         (_, "sessions.subAgentDefaultDesc") => "Sub-agent task",
         (_, "sessions.task") => "Task",
@@ -632,6 +638,10 @@ pub fn tr(language: Language, key: &str) -> &'static str {
         (_, "settings.defaultAppDescription") => "Session source shown when the app starts",
         (_, "settings.showThinking") => "Show thinking",
         (_, "settings.showThinkingDescription") => "Show collapsible reasoning in responses",
+        (_, "settings.includeArchivedSessions") => "Include archived sessions",
+        (_, "settings.includeArchivedSessionsDescription") => {
+            "Show archived OpenCode sessions in the list, marked with an \"Archived\" badge."
+        }
         (_, "settings.collapseBash") => "Collapse Bash by default",
         (_, "settings.collapseBashDescription") => "Collapse tool input and output by default",
         (_, "settings.titleMarquee") => "Title marquee",

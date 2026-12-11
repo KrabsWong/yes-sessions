@@ -121,12 +121,6 @@ impl CodeText {
         }
     }
 }
-impl IntoElement for CodeText {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
 impl Element for CodeText {
     type RequestLayoutState = ();
     type PrepaintState = Hitbox;

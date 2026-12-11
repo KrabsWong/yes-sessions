@@ -21,6 +21,7 @@ use yes_core::usage::{
 };
 use yes_core::{AppType, Language, ProviderRegistry};
 
+use crate::date_time_range::{civil_date, naive_date};
 use crate::i18n::tr;
 
 pub(crate) enum DashboardEvent {
@@ -153,7 +154,7 @@ impl Dashboard {
         let calendars = [from, until].map(|date| {
             cx.new(|cx| {
                 let mut calendar = CalendarState::new(window, cx);
-                calendar.set_date(Date::Single(date), window, cx);
+                calendar.set_date(Date::Single(date.map(civil_date)), window, cx);
                 calendar
             })
         });
@@ -162,8 +163,16 @@ impl Dashboard {
             .map(|calendar| {
                 cx.observe(calendar, |this, _, cx| {
                     if this.custom {
-                        let from = this.calendars[0].read(cx).date().start();
-                        let until = this.calendars[1].read(cx).date().start();
+                        let from = this.calendars[0]
+                            .read(cx)
+                            .date()
+                            .start()
+                            .and_then(naive_date);
+                        let until = this.calendars[1]
+                            .read(cx)
+                            .date()
+                            .start()
+                            .and_then(naive_date);
                         if (from, until) != (this.filter.from, this.filter.until) {
                             this.filter.from = from;
                             this.filter.until = until;
@@ -617,7 +626,7 @@ impl Render for Dashboard {
                                 .zip([this.filter.from, this.filter.until])
                             {
                                 calendar.update(cx, |state, cx| {
-                                    state.set_date(Date::Single(date), window, cx)
+                                    state.set_date(Date::Single(date.map(civil_date)), window, cx)
                                 });
                             }
                         }
@@ -1088,6 +1097,7 @@ mod tests {
                 kind: SessionKind::Main,
                 parent_session_id: None,
                 agent_type: None,
+                archived: false,
             },
             messages: vec![message],
         };

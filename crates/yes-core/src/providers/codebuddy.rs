@@ -840,6 +840,7 @@ impl CodeBuddyProvider {
                 kind: file.kind,
                 parent_session_id: file.parent_id.clone(),
                 agent_type: file.agent_type.clone(),
+                archived: false,
             },
             messages,
         })
@@ -881,6 +882,7 @@ impl CodeBuddyProvider {
             kind: file.kind,
             parent_session_id: file.parent_id.clone(),
             agent_type: file.agent_type.clone(),
+            archived: false,
         })
     }
 }

@@ -137,6 +137,12 @@ pub struct ProviderRegistry {
 
 impl Default for ProviderRegistry {
     fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl ProviderRegistry {
+    pub fn new(include_archived_opencode: bool) -> Self {
         let mut registry = Self {
             providers: HashMap::new(),
         };
@@ -144,13 +150,13 @@ impl Default for ProviderRegistry {
         registry.register(Arc::new(CodeBuddyCnProvider::default()));
         registry.register(Arc::new(WorkBuddyProvider::default()));
         registry.register(Arc::new(ClaudeProvider::default()));
-        registry.register(Arc::new(OpenCodeProvider::default()));
+        registry.register(Arc::new(
+            OpenCodeProvider::default().with_include_archived(include_archived_opencode),
+        ));
         registry.register(Arc::new(CodexProvider::default()));
         registry
     }
-}
 
-impl ProviderRegistry {
     pub fn register(&mut self, provider: Arc<dyn SessionProvider>) {
         self.providers.insert(provider.app_type(), provider);
     }
@@ -364,6 +370,7 @@ mod usage_tests {
                 },
                 parent_session_id: parent.map(str::to_owned),
                 agent_type: None,
+                archived: false,
             },
             messages,
         }

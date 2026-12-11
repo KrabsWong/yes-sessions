@@ -2679,7 +2679,7 @@ fn user_context_payload(index: usize, text: TextView, cx: &App) -> AnyElement {
         .min_w_0()
         .h(px(280.))
         .overflow_hidden()
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .rounded_md()
         .bg(cx.theme().background.opacity(0.5))
         .child(
@@ -4287,7 +4287,7 @@ mod tests {
     #[gpui_kit::test]
     fn user_context_scrolls_to_end_and_back(cx: &mut TestAppContext) {
         use gpui_kit::component::text::TextViewState;
-        use gpui_kit::{ScrollDelta, ScrollWheelEvent, TouchPhase, point};
+        use gpui_kit::{ScrollDelta, ScrollEvent, TouchPhase, point};
         cx.update(gpui_kit::init);
         let mut text = None;
         let outer_scroll = gpui_kit::ScrollHandle::new();
@@ -4317,11 +4317,12 @@ mod tests {
         };
         let initial = offset(cx);
         let scroll = |visual: &mut VisualTestContext, delta| {
-            visual.simulate_event(ScrollWheelEvent {
+            visual.simulate_event(ScrollEvent {
                 position: bounds.center(),
                 delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
                 modifiers: Default::default(),
                 touch_phase: TouchPhase::Moved,
+                source: Default::default(),
             });
             visual.run_until_parked();
         };

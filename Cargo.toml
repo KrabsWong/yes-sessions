@@ -10,32 +10,29 @@ authors = ["Yes, Sessions Team"]
 
 [workspace.dependencies]
 anyhow = "1"
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
-dirs = "6"
-gpui-kit = { version = "=0.7.3" }
-gpui-wry = { version = "=0.7.3" }
+dirs = "7"
+gpui-kit = { version = "=0.13.0" }
+gpui-webview = { version = "=0.13.0" }
+jiff = "1"
 markdown = "1"
 md5 = "0.8"
-notify = "8"
 raw-window-handle = "0.6"
 rayon = "1.12"
 regex = "1"
 rust-embed = "8"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
-walkdir = "2"
-wry = { package = "lb-wry", version = "=0.53.3" }
+walkdir = "3"
+wry = { version = "0.57" }
 
 [patch.crates-io]
 # Correct block's uninhabited external static without changing its API.
 block = { path = "vendor/block" }
 # Preserve scroll anchors across unmeasured transcript rows.
-gpui-pre = { path = "vendor/gpui-pre" }
-# Present embedded AppKit views and the GPUI scene in the same transaction.
-gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
+gpui-pre = { path = "vendor/gpui-pre-0.3.16" }
 
 [profile.release]
 lto = "thin"
@@ -46,11 +43,13 @@ strip = "symbols"
 
 [profile.dev.package]
 gpui-pre = { opt-level = 3 }
+gpui-base = { opt-level = 3 }
 gpui-component = { opt-level = 3 }
 gpui-kit = { opt-level = 3 }
 gpui-kit-assets = { opt-level = 3 }
 gpui-pre-macros = { opt-level = 3 }
 gpui-pre-platform = { opt-level = 3 }
-rustybuzz = { opt-level = 3 }
+gpui-webview = { opt-level = 3 }
+harfrust = { opt-level = 3 }
 taffy = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }

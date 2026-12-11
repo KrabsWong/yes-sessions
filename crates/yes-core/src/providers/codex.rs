@@ -1101,6 +1101,7 @@ impl CodexProvider {
                 .and_then(|source| source.pointer("/subagent/thread_spawn/agent_role"))
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            archived: false,
         })
     }
 
@@ -1224,6 +1225,7 @@ impl CodexProvider {
                 .and_then(|source| source.pointer("/subagent/thread_spawn/agent_role"))
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            archived: false,
         };
         Some((session, messages.unwrap_or_default()))
     }

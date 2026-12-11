@@ -158,7 +158,7 @@ fn main() -> Result<()> {
     click(&mut cx, window, 800.0, 635.0)?;
     cx.simulate_event(
         window,
-        ScrollWheelEvent {
+        ScrollEvent {
             position: point(px(850.0), px(650.0)),
             delta: ScrollDelta::Pixels(point(px(0.0), px(-160.0))),
             ..Default::default()
@@ -175,7 +175,7 @@ fn main() -> Result<()> {
     click(&mut cx, window, 800.0, 730.0)?;
     cx.simulate_event(
         window,
-        ScrollWheelEvent {
+        ScrollEvent {
             position: point(px(850.0), px(650.0)),
             delta: ScrollDelta::Pixels(point(px(0.0), px(-220.0))),
             ..Default::default()
@@ -205,7 +205,7 @@ fn main() -> Result<()> {
     )?;
     cx.simulate_event(
         window,
-        ScrollWheelEvent {
+        ScrollEvent {
             position: point(px(1170.0), px(470.0)),
             delta: ScrollDelta::Pixels(point(px(0.0), px(-180.0))),
             ..Default::default()
@@ -251,7 +251,7 @@ fn main() -> Result<()> {
 
     cx.simulate_event(
         window,
-        ScrollWheelEvent {
+        ScrollEvent {
             position: point(px(850.0), px(650.0)),
             delta: ScrollDelta::Pixels(point(px(0.0), px(-620.0))),
             ..Default::default()
@@ -261,7 +261,7 @@ fn main() -> Result<()> {
     save_capture(&mut cx, window, output_dir.join("subagent-card-light.png"))?;
     cx.simulate_event(
         window,
-        ScrollWheelEvent {
+        ScrollEvent {
             position: point(px(850.0), px(650.0)),
             delta: ScrollDelta::Pixels(point(px(0.0), px(-420.0))),
             ..Default::default()
@@ -275,7 +275,7 @@ fn main() -> Result<()> {
     )?;
     cx.simulate_event(
         window,
-        ScrollWheelEvent {
+        ScrollEvent {
             position: point(px(850.0), px(420.0)),
             delta: ScrollDelta::Pixels(point(px(0.0), px(1040.0))),
             ..Default::default()

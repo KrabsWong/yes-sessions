@@ -50,6 +50,7 @@ pub struct AppSettings {
     pub collapse_bash_blocks: bool,
     pub enable_title_marquee: bool,
     pub show_thinking_content: bool,
+    pub include_archived_opencode_sessions: bool,
     pub chat_layout: ChatLayout,
     pub sidebar_collapsed: bool,
     pub preferred_terminal: PreferredTerminal,
@@ -66,6 +67,7 @@ impl Default for AppSettings {
             collapse_bash_blocks: true,
             enable_title_marquee: true,
             show_thinking_content: false,
+            include_archived_opencode_sessions: false,
             chat_layout: ChatLayout::Left,
             sidebar_collapsed: false,
             preferred_terminal: PreferredTerminal::Auto,
@@ -116,6 +118,7 @@ mod tests {
         let settings: AppSettings = serde_json::from_str(r#"{"language":"zh"}"#).unwrap();
         assert_eq!(settings.language, Language::Zh);
         assert!(settings.collapse_bash_blocks);
+        assert!(!settings.include_archived_opencode_sessions);
         assert_eq!(settings.theme, ThemePreference::System);
     }
 

@@ -1,5 +1,7 @@
 use crate::i18n::tr;
-use chrono::{DateTime, Duration, Local, NaiveDateTime, NaiveTime, TimeZone, Timelike};
+use chrono::{
+    DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike,
+};
 use gpui_kit::base::{Disableable, Selectable, StyledExt};
 use gpui_kit::component::{
     ActiveTheme, IndexPath, Sizable,
@@ -11,6 +13,16 @@ use gpui_kit::*;
 use yes_core::Language;
 
 type TimeSelect = SelectState<Vec<String>>;
+
+/// Convert a chrono date into the calendar's `jiff` civil date.
+pub(crate) fn civil_date(date: NaiveDate) -> jiff::civil::Date {
+    jiff::civil::date(date.year() as i16, date.month() as i8, date.day() as i8)
+}
+
+/// Convert a calendar's `jiff` civil date into a chrono date.
+pub(crate) fn naive_date(date: jiff::civil::Date) -> Option<NaiveDate> {
+    NaiveDate::from_ymd_opt(date.year() as i32, date.month() as u32, date.day() as u32)
+}
 
 #[derive(Clone)]
 pub(crate) enum DateTimeRangeEvent {
@@ -172,7 +184,7 @@ impl DateTimeRangePicker {
     }
 
     fn endpoint(&self, end: usize, cx: &App) -> Option<NaiveDateTime> {
-        let date = self.calendars[end].read(cx).date().start()?;
+        let date = naive_date(self.calendars[end].read(cx).date().start()?)?;
         let time: Vec<u32> = self.times[end]
             .iter()
             .map(|state| {
@@ -248,7 +260,11 @@ impl DateTimeRangePicker {
     ) {
         for (end, value) in [from, until].into_iter().enumerate() {
             self.calendars[end].update(cx, |state, cx| {
-                state.set_date(Date::Single(value.map(|v| v.date())), window, cx);
+                state.set_date(
+                    Date::Single(value.map(|v| civil_date(v.date()))),
+                    window,
+                    cx,
+                );
             });
             let time = value
                 .map(|v| [v.hour(), v.minute(), v.second()])
@@ -583,7 +599,7 @@ mod tests {
         for (index, date) in [(0, start), (1, end)] {
             picker.update(cx, |picker, cx| {
                 picker.calendars[index].update(cx, |calendar, cx| {
-                    calendar.activate_date(date, cx);
+                    calendar.activate_date(civil_date(date), cx);
                 });
             });
             visual.run_until_parked();
@@ -611,7 +627,7 @@ mod tests {
         // Changing the start independently must preserve the end and report invalid order.
         picker.update(cx, |picker, cx| {
             picker.calendars[0].update(cx, |calendar, cx| {
-                calendar.activate_date(end.succ_opt().unwrap(), cx);
+                calendar.activate_date(civil_date(end.succ_opt().unwrap()), cx);
             });
         });
         visual.run_until_parked();

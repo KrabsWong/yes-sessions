@@ -8,7 +8,7 @@ Yes Sessions 是一款仅面向 macOS 的 AI CLI 会话管理器，使用 Rust�
 
 - Rust 2024 edition
 - GPUI Kit / GPUI Component
-- `gpui-wry` + WKWebView（仅用于 Mermaid）
+- `gpui-webview` + WKWebView（仅用于 Mermaid）
 - rusqlite（OpenCode 数据）
 - serde / serde_json（JSON 与 JSONL 数据）
 
