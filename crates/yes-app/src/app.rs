@@ -2663,29 +2663,26 @@ impl YesSessions {
                 .top_0()
                 .w(px(32.))
                 .h(px(height))
-                .on_scroll_wheel(
-                    cx.listener(move |this, event: &ScrollWheelEvent, window, cx| {
-                        if total > count && this.navigator_focus.is_some() {
-                            this.navigator_wheel +=
-                                f32::from(event.delta.pixel_delta(window.line_height()).y);
-                            let steps = (this.navigator_wheel / 24.).trunc() as isize;
-                            if steps != 0 {
-                                this.navigator_wheel -= steps as f32 * 24.;
-                                let previous_start = this.navigator_start.unwrap_or(start);
-                                let next_start = (previous_start as isize - steps)
-                                    .clamp(0, (total - count) as isize)
-                                    as usize;
-                                this.navigator_start = Some(next_start);
-                                this.navigator_focus = this.navigator_focus.map(|position| {
-                                    next_start
-                                        + position.saturating_sub(previous_start).min(count - 1)
-                                });
-                                cx.notify();
-                            }
-                            cx.stop_propagation();
+                .on_scroll(cx.listener(move |this, event: &ScrollEvent, window, cx| {
+                    if total > count && this.navigator_focus.is_some() {
+                        this.navigator_wheel +=
+                            f32::from(event.delta.pixel_delta(window.line_height()).y);
+                        let steps = (this.navigator_wheel / 24.).trunc() as isize;
+                        if steps != 0 {
+                            this.navigator_wheel -= steps as f32 * 24.;
+                            let previous_start = this.navigator_start.unwrap_or(start);
+                            let next_start = (previous_start as isize - steps)
+                                .clamp(0, (total - count) as isize)
+                                as usize;
+                            this.navigator_start = Some(next_start);
+                            this.navigator_focus = this.navigator_focus.map(|position| {
+                                next_start + position.saturating_sub(previous_start).min(count - 1)
+                            });
+                            cx.notify();
                         }
-                    }),
-                ),
+                        cx.stop_propagation();
+                    }
+                })),
         );
         if let Some(position) = focus {
             let (message_index, ref content, turn_index) = user_messages[position];
@@ -4365,7 +4362,7 @@ impl Render for YesSessions {
                             .size_full()
                             .min_w_0()
                             .on_drag_move(cx.listener(
-                                |this, event: &DragMoveEvent<std::rc::Rc<SidebarResize>>, _, cx| {
+                                |this, event: &DragMoveEvent<SidebarResize>, _, cx| {
                                     let max_width = (event.bounds.size.width - px(280.))
                                         .clamp(px(160.), px(960.));
                                     this.sidebar_width = (event.event.position.x
@@ -4399,7 +4396,7 @@ impl Render for YesSessions {
                                             SidebarResize,
                                             |drag, _, _, cx| {
                                                 cx.stop_propagation();
-                                                cx.new(|_| drag.as_ref().clone())
+                                                cx.new(|_| drag.clone())
                                             },
                                         ),
                                     ),
@@ -4744,7 +4741,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn navigator_keeps_its_rail_stable_and_preview_reachable(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::{ScrollDelta, ScrollWheelEvent, TouchPhase, point, px, size};
+        use gpui_kit::{ScrollDelta, ScrollEvent, TouchPhase, point, px, size};
         cx.update(gpui_kit::init);
         let window = cx.open_window(size(px(1000.), px(600.)), super::YesSessions::new);
         let app = window.root(cx).unwrap();
@@ -4816,11 +4813,12 @@ mod tests {
         );
         let tick = visual.debug_bounds("navigator-tick-2").unwrap();
         visual.simulate_mouse_move(tick.center(), None, Default::default());
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: tick.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
             modifiers: Default::default(),
             touch_phase: TouchPhase::Started,
+            source: Default::default(),
         });
         cx.run_until_parked();
         assert!(app.read_with(cx, |app, _| app.navigator_start.unwrap_or_default()) > 0);
@@ -4828,11 +4826,12 @@ mod tests {
             before,
             visual.debug_bounds("user-message-navigator").unwrap()
         );
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: tick.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
             modifiers: Default::default(),
             touch_phase: TouchPhase::Moved,
+            source: Default::default(),
         });
         cx.run_until_parked();
         assert_eq!(app.read_with(cx, |app, _| app.navigator_start), Some(10));
@@ -4864,11 +4863,12 @@ mod tests {
             app.read_with(cx, |app, _| app.navigator_active_message),
             Some(10)
         );
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: point(px(400.), px(400.)),
             delta: ScrollDelta::Pixels(point(px(0.), px(-600.))),
             modifiers: Default::default(),
             touch_phase: TouchPhase::Started,
+            source: Default::default(),
         });
         visual.run_until_parked();
         assert!(app.read_with(cx, |app, _| app.navigator_active_message.unwrap()) > 10);
@@ -5104,7 +5104,7 @@ mod tests {
     #[gpui_kit::test]
     #[ignore = "manual performance probe; set YES_PROFILE_SESSION"]
     fn profile_real_session_render_and_scroll(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::{ScrollDelta, ScrollWheelEvent, TouchPhase, point, px, size};
+        use gpui_kit::{ScrollDelta, ScrollEvent, TouchPhase, point, px, size};
         use std::time::Instant;
         let id = std::env::var("YES_PROFILE_SESSION").expect("set YES_PROFILE_SESSION");
         let provider = yes_core::ProviderRegistry::default()
@@ -5144,11 +5144,12 @@ mod tests {
         let mut frames = Vec::new();
         for _ in 0..40 {
             let start = Instant::now();
-            visual.simulate_event(ScrollWheelEvent {
+            visual.simulate_event(ScrollEvent {
                 position: viewport.center(),
                 delta: ScrollDelta::Pixels(point(px(0.), px(-400.))),
                 modifiers: Default::default(),
                 touch_phase: TouchPhase::Moved,
+                source: Default::default(),
             });
             visual.run_until_parked();
             frames.push(start.elapsed());
@@ -5164,7 +5165,7 @@ mod tests {
     fn fast_upward_scroll_after_jump_latest_preserves_nearby_history(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use gpui_kit::{ScrollDelta, ScrollWheelEvent, TouchPhase, point, px, size};
+        use gpui_kit::{ScrollDelta, ScrollEvent, TouchPhase, point, px, size};
         cx.update(gpui_kit::init);
         let window = cx.open_window(size(px(1000.), px(600.)), super::YesSessions::new);
         let app = window.root(cx).unwrap();
@@ -5218,11 +5219,12 @@ mod tests {
         visual.run_until_parked();
         assert!(visual.debug_bounds("conversation-end").is_some());
         let viewport = visual.debug_bounds("conversation-viewport").unwrap();
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: viewport.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(1500.))),
             modifiers: Default::default(),
             touch_phase: TouchPhase::Moved,
+            source: Default::default(),
         });
         visual.run_until_parked();
         let visible = (0..count)
@@ -5247,11 +5249,12 @@ mod tests {
                         .map(|bounds| (index, bounds))
                 })
                 .collect::<Vec<_>>();
-            visual.simulate_event(ScrollWheelEvent {
+            visual.simulate_event(ScrollEvent {
                 position: viewport.center(),
                 delta: ScrollDelta::Pixels(point(px(0.), px(80.))),
                 modifiers: Default::default(),
                 touch_phase: TouchPhase::Moved,
+                source: Default::default(),
             });
             visual.run_until_parked();
             let shifts = before

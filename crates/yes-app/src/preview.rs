@@ -2416,7 +2416,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn preview_scroll_locks_direction_and_back_preserves_tree(cx: &mut TestAppContext) {
-        use gpui_kit::{ScrollDelta, ScrollWheelEvent, TouchPhase, point};
+        use gpui_kit::{ScrollDelta, ScrollEvent, TouchPhase, point};
         let root = std::env::temp_dir();
         cx.update(gpui_kit::init);
         let window = cx.open_window(size(px(600.), px(600.)), |window, cx| {
@@ -2446,22 +2446,24 @@ mod tests {
             });
             let pane = visual.debug_bounds("preview-left-pane").unwrap();
             visual.simulate_mouse_move(pane.center(), None, Default::default());
-            visual.simulate_event(ScrollWheelEvent {
+            visual.simulate_event(ScrollEvent {
                 position: pane.center(),
                 delta: ScrollDelta::Pixels(point(px(-1.), px(-40.))),
                 modifiers: Default::default(),
                 touch_phase: TouchPhase::Started,
+                source: Default::default(),
             });
             visual.debug_bounds("preview-left-pane").unwrap();
             preview.read_with(cx, |preview, _| {
                 assert_eq!(preview.horizontal_scroll.offset().x, px(0.));
                 assert_eq!(preview.scroll.0.borrow().base_handle.offset().y, px(-40.));
             });
-            visual.simulate_event(ScrollWheelEvent {
+            visual.simulate_event(ScrollEvent {
                 position: pane.center(),
                 delta: ScrollDelta::Pixels(point(px(-40.), px(-1.))),
                 modifiers: Default::default(),
                 touch_phase: TouchPhase::Started,
+                source: Default::default(),
             });
             visual.debug_bounds("preview-left-pane").unwrap();
             preview.read_with(cx, |preview, _| {

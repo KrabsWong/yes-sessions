@@ -18,7 +18,7 @@ static NEXT_DIAGRAM_ID: AtomicUsize = AtomicUsize::new(1);
 pub struct MermaidDiagram {
     source: String,
     dark: bool,
-    surface: Option<(Entity<gpui_wry::WebView>, std::rc::Rc<NativeClip>)>,
+    surface: Option<(Entity<gpui_webview::WebView>, std::rc::Rc<NativeClip>)>,
     language: Language,
     scale: f32,
     id: usize,
@@ -61,7 +61,7 @@ impl Render for MermaidDiagram {
                     .with_html(html)
                     .with_transparent(true)
                     .build_as_child(window)?;
-                let webview = cx.new(|cx| gpui_wry::WebView::new(raw, window, cx));
+                let webview = cx.new(|cx| gpui_webview::WebView::new(raw, window, cx));
                 let clip = std::rc::Rc::new(NativeClip::new(webview.read(cx).raw()));
                 Ok((webview, clip))
             })();

@@ -10,7 +10,8 @@ anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true
 gpui-kit.workspace = true
-gpui-wry.workspace = true
+gpui-webview.workspace = true
+jiff.workspace = true
 markdown.workspace = true
 raw-window-handle.workspace = true
 rust-embed.workspace = true
@@ -28,7 +29,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
-gpui-platform = { package = "gpui-pre-platform", version = "=0.3.9", features = ["test-support"] }
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["test-support"] }
 
 [[bin]]
 name = "yes-sessions"

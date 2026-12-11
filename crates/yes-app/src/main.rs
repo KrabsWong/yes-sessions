@@ -46,5 +46,5 @@ fn open_main_window(cx: &mut App) {
             })
         },
     )
-    .expect("failed to open Yes Sessions window");
+    .detach_and_log_err(cx);
 }

@@ -333,7 +333,7 @@ impl SessionProvider for OpenCodeProvider {
                     title: row.get(2)?,
                     created_at: row.get(3)?,
                     updated_at: row.get(4)?,
-                    message_count: row.get(5)?,
+                    message_count: row.get::<_, i64>(5)? as usize,
                     parent_id: row.get(6)?,
                     archived: row.get(7)?,
                 })
@@ -893,7 +893,7 @@ mod tests {
             connection
                 .execute(
                     "INSERT INTO part VALUES ('parent','message',?1,?2)",
-                    params![index, part.to_string()],
+                    params![index as i64, part.to_string()],
                 )
                 .unwrap();
         }
