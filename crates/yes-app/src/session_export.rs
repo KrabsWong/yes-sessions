@@ -1039,6 +1039,7 @@ mod tests {
             },
             parent_session_id: parent.map(str::to_owned),
             agent_type: None,
+            archived: false,
         }
     }
 

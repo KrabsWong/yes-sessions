@@ -498,7 +498,9 @@ impl YesSessions {
             agent_search: AgentSearch::default(),
             agent_search_landing: None,
             copied_metadata: None,
-            registry: Arc::new(ProviderRegistry::default()),
+            registry: Arc::new(ProviderRegistry::new(
+                settings.include_archived_opencode_sessions,
+            )),
             dashboard: None,
             dashboard_open: false,
             dashboard_subscription: None,
@@ -762,6 +764,17 @@ impl YesSessions {
     fn save_settings(&mut self) {
         if let Err(error) = self.settings_store.save(&self.settings) {
             self.error = Some(error.to_string())
+        }
+    }
+
+    fn ignore_setting_change(_: &mut YesSessions, _: &mut Context<YesSessions>) {}
+
+    fn apply_archived_sessions_setting(&mut self, cx: &mut Context<Self>) {
+        self.registry = Arc::new(ProviderRegistry::new(
+            self.settings.include_archived_opencode_sessions,
+        ));
+        if self.selected_app == AppType::OpenCode {
+            self.load_sessions(cx);
         }
     }
 
@@ -2346,26 +2359,35 @@ impl YesSessions {
                                                     .overflow_hidden()
                                                     .child(title_element),
                                             )
-                                            .when_some(
-                                                session.agent_type.clone(),
-                                                |view, agent| {
-                                                    view.child(
-                                                        div()
-                                                            .rounded(px(4.))
-                                                            .bg(hsla(270. / 360., 0.67, 0.94, 1.))
-                                                            .px(px(6.))
-                                                            .py(px(2.))
-                                                            .text_size(px(10.))
-                                                            .text_color(hsla(
-                                                                270. / 360.,
-                                                                0.67,
-                                                                0.42,
-                                                                1.,
-                                                            ))
-                                                            .child(agent),
-                                                    )
-                                                },
-                                            ),
+                                            .when_some(session.agent_type.clone(), |view, agent| {
+                                                view.child(
+                                                    div()
+                                                        .rounded(px(4.))
+                                                        .bg(hsla(270. / 360., 0.67, 0.94, 1.))
+                                                        .px(px(6.))
+                                                        .py(px(2.))
+                                                        .text_size(px(10.))
+                                                        .text_color(hsla(
+                                                            270. / 360.,
+                                                            0.67,
+                                                            0.42,
+                                                            1.,
+                                                        ))
+                                                        .child(agent),
+                                                )
+                                            })
+                                            .when(session.archived, |view| {
+                                                view.child(
+                                                    div()
+                                                        .rounded(px(4.))
+                                                        .bg(cx.theme().muted)
+                                                        .px(px(6.))
+                                                        .py(px(2.))
+                                                        .text_size(px(10.))
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(tr(language, "sessions.archived")),
+                                                )
+                                            }),
                                     )
                                     .when(view_mode == SessionViewMode::Directory, |view| {
                                         view.child(
@@ -3813,6 +3835,7 @@ impl YesSessions {
                                         tr(language, "settings.titleMarqueeDescription"),
                                         self.settings.enable_title_marquee,
                                         |settings| &mut settings.enable_title_marquee,
+                                        Self::ignore_setting_change,
                                         cx,
                                     ))
                                     .child(self.boolean_setting(
@@ -3822,6 +3845,7 @@ impl YesSessions {
                                         tr(language, "settings.collapseBashDescription"),
                                         self.settings.collapse_bash_blocks,
                                         |settings| &mut settings.collapse_bash_blocks,
+                                        Self::ignore_setting_change,
                                         cx,
                                     ))
                                     .child(self.boolean_setting(
@@ -3831,6 +3855,17 @@ impl YesSessions {
                                         tr(language, "settings.showThinkingDescription"),
                                         self.settings.show_thinking_content,
                                         |settings| &mut settings.show_thinking_content,
+                                        Self::ignore_setting_change,
+                                        cx,
+                                    ))
+                                    .child(self.boolean_setting(
+                                        "include-archived-sessions",
+                                        IconName::Inbox,
+                                        tr(language, "settings.includeArchivedSessions"),
+                                        tr(language, "settings.includeArchivedSessionsDescription"),
+                                        self.settings.include_archived_opencode_sessions,
+                                        |settings| &mut settings.include_archived_opencode_sessions,
+                                        Self::apply_archived_sessions_setting,
                                         cx,
                                     ))
                                     .child(self.chat_layout_setting(cx))
@@ -3919,6 +3954,7 @@ impl YesSessions {
         description: &'static str,
         value: bool,
         field: fn(&mut AppSettings) -> &mut bool,
+        after_change: fn(&mut Self, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         BaseButton::new(id)
@@ -3947,6 +3983,7 @@ impl YesSessions {
                 let current = field(&mut this.settings);
                 *current = !*current;
                 this.save_settings();
+                after_change(this, cx);
                 cx.notify();
             }))
             .child(
@@ -5436,6 +5473,7 @@ mod tests {
             },
             parent_session_id: parent_session_id.map(str::to_owned),
             agent_type: None,
+            archived: false,
         }
     }
 

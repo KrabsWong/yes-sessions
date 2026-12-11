@@ -854,6 +854,7 @@ mod tests {
                 kind,
                 parent_session_id: None,
                 agent_type: None,
+                archived: false,
             },
             messages: vec![message],
         }

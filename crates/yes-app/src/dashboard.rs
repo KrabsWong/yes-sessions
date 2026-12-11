@@ -1088,6 +1088,7 @@ mod tests {
                 kind: SessionKind::Main,
                 parent_session_id: None,
                 agent_type: None,
+                archived: false,
             },
             messages: vec![message],
         };

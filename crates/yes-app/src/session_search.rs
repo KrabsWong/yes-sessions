@@ -467,6 +467,7 @@ mod ui_tests {
                 kind: yes_core::model::SessionKind::Main,
                 parent_session_id: None,
                 agent_type: None,
+                archived: false,
             };
             app.detail = Some(Arc::new(SessionDetail {
                 subtree_usage: None,

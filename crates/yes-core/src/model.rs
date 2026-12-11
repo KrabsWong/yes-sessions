@@ -243,6 +243,9 @@ pub struct Session {
     pub kind: SessionKind,
     pub parent_session_id: Option<String>,
     pub agent_type: Option<String>,
+    /// Currently populated only by the OpenCode provider.
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

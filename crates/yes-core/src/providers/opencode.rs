@@ -15,6 +15,7 @@ use super::SessionProvider;
 #[derive(Debug, Clone)]
 pub struct OpenCodeProvider {
     database_path: PathBuf,
+    include_archived: bool,
 }
 
 #[derive(Debug)]
@@ -26,6 +27,7 @@ struct SessionRow {
     updated_at: i64,
     message_count: usize,
     parent_id: Option<String>,
+    archived: bool,
 }
 
 impl Default for OpenCodeProvider {
@@ -34,13 +36,22 @@ impl Default for OpenCodeProvider {
             database_path: dirs::home_dir()
                 .unwrap_or_default()
                 .join(".local/share/opencode/opencode.db"),
+            include_archived: false,
         }
     }
 }
 
 impl OpenCodeProvider {
     pub fn with_database_path(database_path: PathBuf) -> Self {
-        Self { database_path }
+        Self {
+            database_path,
+            include_archived: false,
+        }
+    }
+
+    pub fn with_include_archived(mut self, include_archived: bool) -> Self {
+        self.include_archived = include_archived;
+        self
     }
 
     fn connection(&self) -> Result<Connection> {
@@ -284,6 +295,7 @@ impl OpenCodeProvider {
             kind,
             parent_session_id: row.parent_id,
             agent_type,
+            archived: row.archived,
         }
     }
 }
@@ -310,10 +322,11 @@ impl SessionProvider for OpenCodeProvider {
             };
             let mut statement = connection.prepare(&format!(
                 "SELECT s.id, s.directory, COALESCE(s.title, ''), s.time_created, s.time_updated, \
-                 (SELECT COUNT(*) FROM {messages} m WHERE m.session_id = s.id), s.parent_id \
-                 FROM {table} s WHERE s.time_archived IS NULL {exclude_migrated}"
+                 (SELECT COUNT(*) FROM {messages} m WHERE m.session_id = s.id), s.parent_id, \
+                 (s.time_archived IS NOT NULL) \
+                 FROM {table} s WHERE (?1 OR s.time_archived IS NULL) {exclude_migrated}"
             ))?;
-            let rows = statement.query_map([], |row| {
+            let rows = statement.query_map(params![self.include_archived], |row| {
                 Ok(SessionRow {
                     id: row.get(0)?,
                     directory: row.get(1)?,
@@ -322,6 +335,7 @@ impl SessionProvider for OpenCodeProvider {
                     updated_at: row.get(4)?,
                     message_count: row.get(5)?,
                     parent_id: row.get(6)?,
+                    archived: row.get(7)?,
                 })
             })?;
             for row in rows {
@@ -336,13 +350,13 @@ impl SessionProvider for OpenCodeProvider {
         let connection = self.connection()?;
         for (table, _) in Self::tables(&connection)? {
             let row = connection.query_row(
-                &format!("SELECT id, directory, COALESCE(title, ''), time_created, time_updated, parent_id \
-                 FROM {table} WHERE id = ?1"),
+                &format!("SELECT id, directory, COALESCE(title, ''), time_created, time_updated, parent_id, \
+                 (time_archived IS NOT NULL) FROM {table} WHERE id = ?1"),
                 params![session_id],
                 |row| Ok(SessionRow {
                     id: row.get(0)?, directory: row.get(1)?, title: row.get(2)?,
                     created_at: row.get(3)?, updated_at: row.get(4)?,
-                    message_count: 0, parent_id: row.get(5)?,
+                    message_count: 0, parent_id: row.get(5)?, archived: row.get(6)?,
                 }),
             ).optional()?;
             let Some(row) = row else { continue };
@@ -687,6 +701,7 @@ mod tests {
                 .all(|pair| pair[0].updated_at >= pair[1].updated_at)
         );
         assert!(!sessions.iter().any(|session| session.id == "archived"));
+        assert!(sessions.iter().all(|session| !session.archived));
         assert_eq!(
             sessions
                 .iter()
@@ -750,6 +765,58 @@ mod tests {
         assert_eq!(provider.sessions().unwrap().len(), 3);
         assert_eq!(provider.stats().unwrap().total_messages, 4);
         assert!(provider.session_detail("new").unwrap().is_some());
+        drop(connection);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn optionally_includes_archived_v2_sessions_with_an_archived_flag() {
+        let path =
+            std::env::temp_dir().join(format!("yes-opencode-archived-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                r#"
+            CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER, parent_id TEXT);
+            CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+            CREATE TABLE part (session_id TEXT, message_id TEXT, time_created INTEGER, data TEXT);
+            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER, parent_id TEXT);
+            CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+            INSERT INTO session VALUES ('active','/tmp','Still active',1,2,NULL,NULL);
+            INSERT INTO session_v2 VALUES ('archived','/tmp','Archived in v2',1,3,4,NULL),
+                ('active','/tmp','Still active',1,3,NULL,NULL);
+            INSERT INTO session_message VALUES ('archived-user','archived','user',1,1,'{"text":"Old prompt"}');
+        "#,
+            )
+            .unwrap();
+        let provider =
+            OpenCodeProvider::with_database_path(path.clone()).with_include_archived(true);
+        let sessions = provider.sessions().unwrap();
+        assert_eq!(sessions.len(), 2);
+        let archived = sessions
+            .iter()
+            .filter(|session| session.id == "archived")
+            .collect::<Vec<_>>();
+        assert_eq!(archived.len(), 1);
+        assert!(archived[0].archived);
+        assert!(
+            !sessions
+                .iter()
+                .find(|session| session.id == "active")
+                .unwrap()
+                .archived
+        );
+        assert_eq!(
+            provider
+                .session_detail("archived")
+                .unwrap()
+                .unwrap()
+                .messages[0]
+                .content
+                .as_deref(),
+            Some("Old prompt")
+        );
         drop(connection);
         std::fs::remove_file(path).unwrap();
     }

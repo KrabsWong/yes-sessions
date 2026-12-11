@@ -642,6 +642,7 @@ impl ClaudeProvider {
             },
             parent_session_id: child.map(|(parent, _)| parent),
             agent_type: None,
+            archived: false,
         })
     }
 
@@ -711,6 +712,7 @@ impl ClaudeProvider {
             kind: SessionKind::Main,
             parent_session_id: None,
             agent_type: None,
+            archived: false,
         })
     }
 
@@ -956,6 +958,7 @@ impl ClaudeProvider {
                 kind: SessionKind::Main,
                 parent_session_id: None,
                 agent_type: None,
+                archived: false,
             },
             messages,
         })
