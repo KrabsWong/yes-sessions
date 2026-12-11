@@ -33,7 +33,7 @@ jobs:
         with:
           ref: ${{ steps.tag.outputs.value }}
 
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-apple-darwin
           components: rustfmt
