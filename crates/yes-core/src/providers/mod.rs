@@ -24,6 +24,11 @@ pub trait SessionProvider: Send + Sync {
     fn app_type(&self) -> AppType;
     fn is_available(&self) -> bool;
     fn sessions(&self) -> Result<Vec<Session>>;
+    /// Optional fast initial session batch (e.g. cached summaries or most recent N files)
+    /// so the UI can render immediately before a full background refresh completes.
+    fn fast_sessions(&self) -> Result<Option<Vec<Session>>> {
+        Ok(None)
+    }
     fn session_detail(&self, session_id: &str) -> Result<Option<SessionDetail>>;
 
     /// Load a listed session for search without repeating provider-wide discovery.

@@ -1014,11 +1014,19 @@ impl YesSessions {
         let Some(provider) = self.registry.get(self.selected_app) else {
             return;
         };
-        let task = cx
-            .background_executor()
-            .spawn(async move { provider.sessions().map_err(|error| error.to_string()) });
+        let task = cx.background_executor().spawn(async move {
+            if let Ok(Some(fast)) = provider.fast_sessions()
+                && !fast.is_empty()
+            {
+                return (Ok(fast), true);
+            }
+            (
+                provider.sessions().map_err(|error| error.to_string()),
+                false,
+            )
+        });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (result, needs_full_refresh) = task.await;
             let Some(this) = this.upgrade() else { return };
             this.update(cx, |this, cx| {
                 if this.sessions_generation != generation {
@@ -1042,6 +1050,9 @@ impl YesSessions {
                             .cloned()
                         {
                             this.select_session(first.id, cx);
+                        }
+                        if needs_full_refresh {
+                            this.refresh_sessions(cx);
                         }
                     }
                     Err(error) => this.error = Some(error),

@@ -1,9 +1,12 @@
 use std::{
     collections::{HashMap, HashSet},
-    fs,
-    io::Read,
+    fs::{self, OpenOptions},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::{Component, Path, PathBuf},
-    sync::LazyLock,
+    sync::{
+        Arc, LazyLock, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::UNIX_EPOCH,
 };
 
@@ -11,6 +14,7 @@ use anyhow::Result;
 use chrono::{DateTime, TimeZone as _, Utc};
 use rayon::prelude::*;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
@@ -20,14 +24,18 @@ use crate::{
     model::{SessionKind, TokenUsage, ToolOutput},
 };
 
-const SUMMARY_PREFIX_BYTES: u64 = 256 * 1024;
+const SUMMARY_PREFIX_BYTES: u64 = 64 * 1024;
+const FAST_SESSION_LIMIT: usize = 80;
+const SUMMARY_CACHE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone)]
 pub struct CodeBuddyProvider {
     root: PathBuf,
+    cache_path: Option<PathBuf>,
+    memory_cache: Arc<RwLock<HashMap<PathBuf, CachedSummary>>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionFile {
     path: PathBuf,
     project_cwd: PathBuf,
@@ -41,20 +49,148 @@ struct SessionFile {
     updated_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedSummary {
+    size: u64,
+    modified_ms: i64,
+    file: SessionFile,
+    session: Option<Session>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SummaryCacheDisk {
+    version: u32,
+    entries: Vec<CachedSummary>,
+}
+
+#[derive(Debug, Clone)]
+struct DiscoveredFile {
+    project_root: PathBuf,
+    decoded_cwd: PathBuf,
+    path: PathBuf,
+    created_at: i64,
+    updated_at: i64,
+    size: u64,
+    modified_nanos: i64,
+}
+
+struct LoadedSummary {
+    file: SessionFile,
+    session: Option<Session>,
+}
+
 impl Default for CodeBuddyProvider {
     fn default() -> Self {
         Self {
             root: dirs::home_dir().unwrap_or_default().join(".codebuddy"),
+            cache_path: dirs::cache_dir()
+                .map(|dir| dir.join("yes-sessions/codebuddy-summary-cache.json")),
+            memory_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
 
 impl CodeBuddyProvider {
     pub fn with_root(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            cache_path: None,
+            memory_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
     }
+
+    pub fn with_cache_path(mut self, path: Option<PathBuf>) -> Self {
+        self.cache_path = path;
+        self.memory_cache = Arc::new(RwLock::new(HashMap::new()));
+        self
+    }
+
     fn projects_path(&self) -> PathBuf {
         self.root.join("projects")
+    }
+
+    fn ensure_cache_loaded(&self) {
+        let empty = self
+            .memory_cache
+            .read()
+            .map(|cache| cache.is_empty())
+            .unwrap_or(false);
+        if !empty {
+            return;
+        }
+        let Some(path) = &self.cache_path else {
+            return;
+        };
+        if !path.exists() {
+            return;
+        }
+        let Some(loaded) = Self::load_summary_cache(path) else {
+            return;
+        };
+        if let Ok(mut cache) = self.memory_cache.write()
+            && cache.is_empty()
+        {
+            *cache = loaded;
+        }
+    }
+
+    fn load_summary_cache(path: &Path) -> Option<HashMap<PathBuf, CachedSummary>> {
+        let file = fs::File::open(path).ok()?;
+        let disk: SummaryCacheDisk = serde_json::from_reader(BufReader::new(file)).ok()?;
+        (disk.version == SUMMARY_CACHE_VERSION).then(|| {
+            disk.entries
+                .into_iter()
+                .map(|entry| (entry.file.path.clone(), entry))
+                .collect()
+        })
+    }
+
+    fn save_summary_cache(
+        path: &Path,
+        entries: &HashMap<PathBuf, CachedSummary>,
+    ) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let (temporary, file) = loop {
+            let temporary = parent.join(format!(
+                ".codebuddy-summary-{}-{}.tmp",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&temporary) {
+                Ok(file) => break (temporary, file),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        let result = (|| {
+            let mut entries = entries.values().cloned().collect::<Vec<_>>();
+            entries.sort_by(|a, b| a.file.path.cmp(&b.file.path));
+            let disk = SummaryCacheDisk {
+                version: SUMMARY_CACHE_VERSION,
+                entries,
+            };
+            let mut writer = BufWriter::new(file);
+            serde_json::to_writer(&mut writer, &disk)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            fs::rename(&temporary, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temporary);
+        }
+        result
     }
 
     fn values(path: &Path) -> Vec<Value> {
@@ -551,20 +687,23 @@ impl CodeBuddyProvider {
         messages
     }
 
-    fn file_times(path: &Path) -> (i64, i64, u64) {
+    fn file_times(path: &Path) -> (i64, i64, u64, i64) {
         let Ok(metadata) = fs::metadata(path) else {
-            return (0, 0, 0);
+            return (0, 0, 0, 0);
         };
-        let millis = |time: std::io::Result<std::time::SystemTime>| {
+        let nanos = |time: std::io::Result<std::time::SystemTime>| {
             time.ok()
                 .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
-                .map(|value| value.as_millis() as i64)
+                .map(|value| value.as_nanos() as i64)
                 .unwrap_or(0)
         };
+        let created = nanos(metadata.created());
+        let modified = nanos(metadata.modified());
         (
-            millis(metadata.created()),
-            millis(metadata.modified()),
+            created / 1_000_000,
+            modified / 1_000_000,
             metadata.len(),
+            modified,
         )
     }
 
@@ -576,10 +715,10 @@ impl CodeBuddyProvider {
         PathBuf::from(format!("/{}", name.replace('-', "/")))
     }
 
-    fn discover(&self) -> Vec<SessionFile> {
-        let mut files = Vec::new();
+    fn scan_files(&self) -> Vec<DiscoveredFile> {
+        let mut discovered = Vec::new();
         let Ok(projects) = fs::read_dir(self.projects_path()) else {
-            return files;
+            return discovered;
         };
         for project in projects
             .flatten()
@@ -596,81 +735,218 @@ impl CodeBuddyProvider {
                 })
             {
                 let path = entry.path().to_path_buf();
-                let (created_at, updated_at, size) = Self::file_times(&path);
-                let records = Self::summary_values(&path);
-                let identity = records
-                    .iter()
-                    .take(64)
-                    .find_map(|value| Self::string(value.get("cwd")))
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| decoded.clone());
-                let internal_id = records
-                    .iter()
-                    .take(64)
-                    .find_map(|value| Self::string(value.get("sessionId")));
-                let agent_type = records.iter().take(64).find_map(|value| {
-                    (value
-                        .pointer("/providerData/isSubAgent")
-                        .and_then(Value::as_bool)
-                        == Some(true))
-                    .then(|| Self::string(value.pointer("/providerData/agent")))
-                    .flatten()
-                });
-                let relative = path.strip_prefix(&project_root).unwrap_or(&path);
-                let components = relative
-                    .components()
-                    .filter_map(|part| match part {
-                        Component::Normal(value) => value.to_str().map(str::to_owned),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                let subagent_index = components.iter().position(|part| part == "subagents");
-                let kind = if subagent_index.is_some() {
-                    SessionKind::Subagent
-                } else {
-                    SessionKind::Main
-                };
-                let parent_id = subagent_index
-                    .and_then(|index| index.checked_sub(1))
-                    .and_then(|index| components.get(index))
-                    .cloned();
-                let id = path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                files.push(SessionFile {
+                let (created_at, updated_at, size, modified_nanos) = Self::file_times(&path);
+                discovered.push(DiscoveredFile {
+                    project_root: project_root.clone(),
+                    decoded_cwd: decoded.clone(),
                     path,
-                    project_cwd: identity,
-                    id,
-                    internal_id,
-                    parent_id,
-                    agent_type,
-                    kind,
-                    size,
                     created_at,
                     updated_at,
+                    size,
+                    modified_nanos,
                 });
             }
         }
-        let aliases = files
+        discovered
+    }
+
+    fn session_file(discovered: &DiscoveredFile, records: &[Value]) -> SessionFile {
+        let identity = records
             .iter()
-            .flat_map(|file| {
-                std::iter::once((file.id.clone(), file.id.clone()))
-                    .chain(file.internal_id.clone().map(|id| (id, file.id.clone())))
+            .take(64)
+            .find_map(|value| Self::string(value.get("cwd")))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| discovered.decoded_cwd.clone());
+        let internal_id = records
+            .iter()
+            .take(64)
+            .find_map(|value| Self::string(value.get("sessionId")));
+        let agent_type = records.iter().take(64).find_map(|value| {
+            (value
+                .pointer("/providerData/isSubAgent")
+                .and_then(Value::as_bool)
+                == Some(true))
+            .then(|| Self::string(value.pointer("/providerData/agent")))
+            .flatten()
+        });
+        let relative = discovered
+            .path
+            .strip_prefix(&discovered.project_root)
+            .unwrap_or(&discovered.path);
+        let components = relative
+            .components()
+            .filter_map(|part| match part {
+                Component::Normal(value) => value.to_str().map(str::to_owned),
+                _ => None,
             })
-            .collect::<HashMap<_, _>>();
-        for file in &mut files {
-            if let Some(parent) = &file.parent_id {
-                file.parent_id = Some(
-                    aliases
-                        .get(parent)
-                        .cloned()
-                        .unwrap_or_else(|| parent.clone()),
+            .collect::<Vec<_>>();
+        let subagent_index = components.iter().position(|part| part == "subagents");
+        let kind = if subagent_index.is_some() {
+            SessionKind::Subagent
+        } else {
+            SessionKind::Main
+        };
+        let parent_id = subagent_index
+            .and_then(|index| index.checked_sub(1))
+            .and_then(|index| components.get(index))
+            .cloned();
+        let id = discovered
+            .path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        SessionFile {
+            path: discovered.path.clone(),
+            project_cwd: identity,
+            id,
+            internal_id,
+            parent_id,
+            agent_type,
+            kind,
+            size: discovered.size,
+            created_at: discovered.created_at,
+            updated_at: discovered.updated_at,
+        }
+    }
+
+    fn direct_session_file(&self, session_id: &str) -> Option<SessionFile> {
+        let discovered = self
+            .scan_files()
+            .into_iter()
+            .filter(|file| file.path.file_stem().and_then(|stem| stem.to_str()) == Some(session_id))
+            .max_by_key(|file| file.size)?;
+        self.ensure_cache_loaded();
+        if let Ok(cache) = self.memory_cache.read()
+            && let Some(entry) = cache.get(&discovered.path)
+            && entry.size == discovered.size
+            && entry.modified_ms == discovered.modified_nanos / 1_000_000
+        {
+            return Some(entry.file.clone());
+        }
+        let records = Self::summary_values(&discovered.path);
+        Some(Self::session_file(&discovered, &records))
+    }
+
+    fn discover(&self) -> Vec<LoadedSummary> {
+        self.ensure_cache_loaded();
+        let cached = self
+            .memory_cache
+            .read()
+            .map(|cache| cache.clone())
+            .unwrap_or_default();
+        let discovered = self.scan_files();
+        let present = discovered
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<HashSet<_>>();
+        let results = discovered
+            .into_par_iter()
+            .map(|discovered| {
+                let modified_ms = discovered.modified_nanos / 1_000_000;
+                if let Some(entry) = cached.get(&discovered.path)
+                    && entry.size == discovered.size
+                    && entry.modified_ms == modified_ms
+                {
+                    return (entry.clone(), false);
+                }
+                let records = Self::summary_values(&discovered.path);
+                let file = Self::session_file(&discovered, &records);
+                let session = self.summary_for_records(&file, &records);
+                (
+                    CachedSummary {
+                        size: discovered.size,
+                        modified_ms,
+                        file,
+                        session,
+                    },
+                    true,
                 )
+            })
+            .collect::<Vec<_>>();
+
+        let mut changed = results.iter().any(|(_, parsed)| *parsed);
+        if !changed {
+            changed = cached.keys().any(|path| !present.contains(path));
+        }
+        let new_cache = results
+            .iter()
+            .map(|(entry, _)| (entry.file.path.clone(), entry.clone()))
+            .collect::<HashMap<_, _>>();
+        if let Some(cache_path) = &self.cache_path
+            && changed
+        {
+            let _ = Self::save_summary_cache(cache_path, &new_cache);
+        }
+        if let Ok(mut memory) = self.memory_cache.write() {
+            *memory = new_cache;
+        }
+
+        let mut loaded = results
+            .into_iter()
+            .map(|(entry, _)| LoadedSummary {
+                file: entry.file,
+                session: entry.session,
+            })
+            .collect::<Vec<_>>();
+        Self::resolve_aliases(&mut loaded);
+        loaded
+    }
+
+    fn resolve_aliases(loaded: &mut [LoadedSummary]) {
+        let mut aliases = HashMap::new();
+        for loaded in loaded.iter() {
+            aliases.insert(loaded.file.id.clone(), loaded.file.id.clone());
+            if let Some(internal_id) = &loaded.file.internal_id {
+                aliases.insert(internal_id.clone(), loaded.file.id.clone());
             }
         }
-        files
+        for loaded in loaded.iter_mut() {
+            if let Some(parent) = &loaded.file.parent_id {
+                let resolved = aliases
+                    .get(parent)
+                    .cloned()
+                    .unwrap_or_else(|| parent.clone());
+                loaded.file.parent_id = Some(resolved.clone());
+                if let Some(session) = loaded.session.as_mut() {
+                    session.parent_session_id = Some(resolved);
+                }
+            } else if let Some(session) = loaded.session.as_mut() {
+                session.parent_session_id = None;
+            }
+        }
+    }
+
+    fn sessions_from_loaded(
+        &self,
+        loaded: Vec<LoadedSummary>,
+        active: &HashMap<String, String>,
+    ) -> Vec<Session> {
+        let mut by_id: HashMap<String, (Session, u64)> = HashMap::new();
+        for loaded in loaded {
+            let file = loaded.file;
+            let Some(mut session) = loaded.session else {
+                continue;
+            };
+            let active_value = active
+                .get(&file.id)
+                .or_else(|| file.internal_id.as_ref().and_then(|id| active.get(id)));
+            if let Some(title) = active_value {
+                if !title.is_empty() {
+                    session.file_name = title.clone();
+                    session.last_message = title.clone();
+                }
+            }
+            match by_id.get(&session.id) {
+                Some((_, size)) if *size >= file.size => {}
+                _ => {
+                    by_id.insert(session.id.clone(), (session, file.size));
+                }
+            }
+        }
+        let mut sessions = by_id.into_values().map(|value| value.0).collect::<Vec<_>>();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        sessions
     }
 
     fn active_titles(&self) -> HashMap<String, String> {
@@ -846,12 +1122,11 @@ impl CodeBuddyProvider {
         })
     }
 
-    fn summary_for(&self, file: &SessionFile) -> Option<Session> {
+    fn summary_for_records(&self, file: &SessionFile, records: &[Value]) -> Option<Session> {
         if file.size == 0 {
             return None;
         }
-        let records = Self::summary_values(&file.path);
-        let messages = self.normalize(&records, file.updated_at);
+        let messages = self.normalize(records, file.updated_at);
         // Only discard an empty normalized history when the bounded summary covers
         // the whole file. Large transcripts may start with a record beyond the cap.
         if messages.is_empty() && file.size <= SUMMARY_PREFIX_BYTES {
@@ -896,33 +1171,48 @@ impl SessionProvider for CodeBuddyProvider {
     }
 
     fn sessions(&self) -> Result<Vec<Session>> {
+        let loaded = self.discover();
         let active = self.active_titles();
-        let mut by_id: HashMap<String, (Session, u64)> = HashMap::new();
-        let summaries = self
-            .discover()
-            .into_par_iter()
-            .filter_map(|file| self.summary_for(&file).map(|session| (file, session)))
-            .collect::<Vec<_>>();
-        for (file, mut session) in summaries {
-            let active_value = active
-                .get(&file.id)
-                .or_else(|| file.internal_id.as_ref().and_then(|id| active.get(id)));
-            if let Some(title) = active_value {
-                if !title.is_empty() {
-                    session.file_name = title.clone();
-                    session.last_message = title.clone();
-                }
-            }
-            match by_id.get(&session.id) {
-                Some((_, size)) if *size >= file.size => {}
-                _ => {
-                    by_id.insert(session.id.clone(), (session, file.size));
-                }
-            }
+        Ok(self.sessions_from_loaded(loaded, &active))
+    }
+
+    fn fast_sessions(&self) -> Result<Option<Vec<Session>>> {
+        self.ensure_cache_loaded();
+        let cached = self
+            .memory_cache
+            .read()
+            .map(|cache| cache.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        if !cached.is_empty() {
+            let mut loaded = cached
+                .into_iter()
+                .map(|entry| LoadedSummary {
+                    file: entry.file,
+                    session: entry.session,
+                })
+                .collect::<Vec<_>>();
+            Self::resolve_aliases(&mut loaded);
+            let active = self.active_titles();
+            return Ok(Some(self.sessions_from_loaded(loaded, &active)));
         }
-        let mut sessions = by_id.into_values().map(|value| value.0).collect::<Vec<_>>();
-        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
-        Ok(sessions)
+        let mut discovered = self.scan_files();
+        if discovered.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        discovered.sort_by_key(|file| std::cmp::Reverse(file.updated_at));
+        discovered.truncate(FAST_SESSION_LIMIT);
+        let mut loaded = discovered
+            .into_par_iter()
+            .map(|discovered| {
+                let records = Self::summary_values(&discovered.path);
+                let file = Self::session_file(&discovered, &records);
+                let session = self.summary_for_records(&file, &records);
+                LoadedSummary { file, session }
+            })
+            .collect::<Vec<_>>();
+        Self::resolve_aliases(&mut loaded);
+        let active = self.active_titles();
+        Ok(Some(self.sessions_from_loaded(loaded, &active)))
     }
 
     fn session_detail_for_search(&self, session: &Session) -> Result<Option<SessionDetail>> {
@@ -931,7 +1221,7 @@ impl SessionProvider for CodeBuddyProvider {
             path.file_stem().and_then(|stem| stem.to_str()) == Some(session.id.as_str()),
             "Session path does not match its ID"
         );
-        let (created_at, updated_at, size) = Self::file_times(&path);
+        let (created_at, updated_at, size, _) = Self::file_times(&path);
         Ok(self.detail_for(&SessionFile {
             path,
             project_cwd: session.directory.clone().unwrap_or_default(),
@@ -951,12 +1241,20 @@ impl SessionProvider for CodeBuddyProvider {
     }
 
     fn session_detail(&self, session_id: &str) -> Result<Option<SessionDetail>> {
+        if let Some(file) = self.direct_session_file(session_id)
+            && let Some(detail) = self.detail_for(&file)
+        {
+            return Ok(Some(detail));
+        }
         let files = self.discover();
         Ok(files
-            .iter()
-            .filter(|file| file.id == session_id || file.internal_id.as_deref() == Some(session_id))
-            .max_by_key(|file| file.size)
-            .and_then(|file| self.detail_for(file)))
+            .into_iter()
+            .filter(|loaded| {
+                loaded.file.id == session_id
+                    || loaded.file.internal_id.as_deref() == Some(session_id)
+            })
+            .max_by_key(|loaded| loaded.file.size)
+            .and_then(|loaded| self.detail_for(&loaded.file)))
     }
 }
 
@@ -1212,6 +1510,65 @@ mod tests {
     }
 
     #[test]
+    fn summary_cache_reuses_unchanged_files_and_invalidates_on_change() {
+        let root = std::env::temp_dir().join(format!("yes-codebuddy-cache-{}", std::process::id()));
+        let project = root.join("projects/Users-test-project");
+        fs::create_dir_all(&project).unwrap();
+        let path = project.join("cache-test.jsonl");
+        let original = json!({
+            "type": "message", "role": "user", "sessionId": "cache-test",
+            "timestamp": 1_000, "content": "first message"
+        })
+        .to_string();
+        fs::write(&path, &original).unwrap();
+        let original_modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let cache_path = root.join("cache/summary-cache.json");
+        let provider =
+            CodeBuddyProvider::with_root(root.clone()).with_cache_path(Some(cache_path.clone()));
+        let sessions = provider.sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].first_message, "first message");
+        assert!(cache_path.exists());
+
+        // A fresh provider reuses the disk cache without parsing the unchanged file.
+        let reopened =
+            CodeBuddyProvider::with_root(root.clone()).with_cache_path(Some(cache_path.clone()));
+        fs::write(&path, "x".repeat(original.len())).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(original_modified))
+            .unwrap();
+        let cached = reopened.sessions().unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].first_message, "first message");
+
+        // Modifying the transcript invalidates the entry and refreshes the cache on disk.
+        fs::write(
+            &path,
+            json!({
+                "type": "message", "role": "user", "sessionId": "cache-test",
+                "timestamp": 2_000, "content": "second message"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let updated = reopened.sessions().unwrap();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].first_message, "second message");
+        let disk: SummaryCacheDisk =
+            serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+        assert_eq!(disk.version, SUMMARY_CACHE_VERSION);
+        assert_eq!(disk.entries.len(), 1);
+        assert_eq!(
+            disk.entries[0].session.as_ref().unwrap().first_message,
+            "second message"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn idle_session_heartbeat_does_not_override_transcript_recency() {
         use std::time::Duration;
         let root =
@@ -1269,6 +1626,97 @@ mod tests {
             .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(500)))
             .unwrap();
         assert_eq!(provider.sessions().unwrap()[0].id, "idle");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fast_sessions_cold_start_returns_most_recent_without_partial_cache() {
+        use std::time::Duration;
+        let root =
+            std::env::temp_dir().join(format!("yes-codebuddy-fast-cold-{}", std::process::id()));
+        let project = root.join("projects/Users-test-project");
+        fs::create_dir_all(&project).unwrap();
+        for index in 0..100 {
+            let id = format!("session-{index:03}");
+            let path = project.join(format!("{id}.jsonl"));
+            fs::write(
+                &path,
+                json!({
+                    "type": "message", "role": "user", "sessionId": id,
+                    "timestamp": index * 1000, "content": format!("message {index}")
+                })
+                .to_string(),
+            )
+            .unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(
+                    fs::FileTimes::new()
+                        .set_modified(UNIX_EPOCH + Duration::from_secs(1000 + index as u64)),
+                )
+                .unwrap();
+        }
+        let cache_path = root.join("cache/summary-cache.json");
+        let provider =
+            CodeBuddyProvider::with_root(root.clone()).with_cache_path(Some(cache_path.clone()));
+        let fast = provider.fast_sessions().unwrap().unwrap();
+        assert_eq!(fast.len(), FAST_SESSION_LIMIT);
+        assert_eq!(fast.first().unwrap().id, "session-099");
+        assert_eq!(fast.last().unwrap().id, "session-020");
+        assert!(
+            fast.windows(2)
+                .all(|pair| pair[0].updated_at >= pair[1].updated_at)
+        );
+        // Cold fast path must not persist a partial cache.
+        assert!(!cache_path.exists());
+        assert!(provider.memory_cache.read().unwrap().is_empty());
+
+        let full = provider.sessions().unwrap();
+        assert_eq!(full.len(), 100);
+        assert!(cache_path.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fast_sessions_warm_start_uses_cache_without_reparsing() {
+        let root =
+            std::env::temp_dir().join(format!("yes-codebuddy-fast-warm-{}", std::process::id()));
+        let project = root.join("projects/Users-test-project");
+        fs::create_dir_all(&project).unwrap();
+        let path = project.join("warm-session.jsonl");
+        let original = json!({
+            "type": "message", "role": "user", "sessionId": "warm-session",
+            "timestamp": 1_000, "content": "cached message"
+        })
+        .to_string();
+        fs::write(&path, &original).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let cache_path = root.join("cache/summary-cache.json");
+        let provider =
+            CodeBuddyProvider::with_root(root.clone()).with_cache_path(Some(cache_path.clone()));
+        let full = provider.sessions().unwrap();
+        assert_eq!(full.len(), 1);
+        assert!(cache_path.exists());
+        let cached_disk = fs::read(&cache_path).unwrap();
+
+        // A fresh provider loads the disk cache; corrupt the file while preserving
+        // size and mtime to prove the warm path never re-parses it.
+        let reopened =
+            CodeBuddyProvider::with_root(root.clone()).with_cache_path(Some(cache_path.clone()));
+        fs::write(&path, "x".repeat(original.len())).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        let warm = reopened.fast_sessions().unwrap().unwrap();
+        assert_eq!(warm.len(), 1);
+        assert_eq!(warm[0].id, "warm-session");
+        assert_eq!(warm[0].first_message, "cached message");
+        assert_eq!(fs::read(&cache_path).unwrap(), cached_disk);
         fs::remove_dir_all(root).unwrap();
     }
 
