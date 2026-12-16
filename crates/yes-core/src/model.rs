@@ -12,16 +12,18 @@ pub enum AppType {
     Claude,
     OpenCode,
     Codex,
+    Antigravity,
 }
 
 impl AppType {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::CodeBuddy,
         Self::CodeBuddyCn,
         Self::WorkBuddy,
         Self::Claude,
         Self::OpenCode,
         Self::Codex,
+        Self::Antigravity,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -32,6 +34,7 @@ impl AppType {
             Self::Claude => "claude",
             Self::OpenCode => "opencode",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -43,6 +46,7 @@ impl AppType {
             Self::Claude => "Claude Code",
             Self::OpenCode => "OpenCode",
             Self::Codex => "Codex CLI",
+            Self::Antigravity => "Antigravity",
         }
     }
 }
@@ -64,6 +68,7 @@ impl FromStr for AppType {
             "claude" => Ok(Self::Claude),
             "opencode" => Ok(Self::OpenCode),
             "codex" => Ok(Self::Codex),
+            "antigravity" => Ok(Self::Antigravity),
             _ => Err(format!("unknown app type: {value}")),
         }
     }
@@ -164,6 +169,15 @@ impl TokenUsage {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedSession {
+    pub app_type: AppType,
+    pub session_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_count: Option<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -192,6 +206,8 @@ pub struct SessionMessage {
     pub metadata: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_session: Option<LinkedSession>,
 }
 
 impl SessionMessage {
@@ -215,6 +231,7 @@ impl SessionMessage {
             call_id: None,
             metadata: Map::new(),
             model: None,
+            linked_session: None,
         }
     }
 }
@@ -325,5 +342,17 @@ mod tests {
         assert_eq!(AppType::Claude.display_name(), "Claude Code");
         assert_eq!(AppType::OpenCode.display_name(), "OpenCode");
         assert_eq!(AppType::Codex.display_name(), "Codex CLI");
+        assert_eq!(AppType::Antigravity.display_name(), "Antigravity");
+        assert_eq!(AppType::Antigravity.as_str(), "antigravity");
+        assert_eq!(
+            "antigravity".parse::<AppType>().unwrap(),
+            AppType::Antigravity
+        );
+        assert_eq!(
+            serde_json::to_string(&AppType::Antigravity).unwrap(),
+            "\"antigravity\""
+        );
+        assert_eq!(AppType::ALL.len(), 7);
+        assert!(AppType::ALL.contains(&AppType::Antigravity));
     }
 }

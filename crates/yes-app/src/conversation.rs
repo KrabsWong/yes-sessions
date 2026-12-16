@@ -1738,6 +1738,18 @@ fn render_tool(
     let Some(item) = tool_use.or(tool_result) else {
         return div().into_any_element();
     };
+    let linked_session = tool_use.and_then(|item| item.message.linked_session.clone());
+    let linked_session_active = linked_session.as_ref().is_some_and(|linked| {
+        owner.upgrade().is_some_and(|owner| {
+            owner
+                .read(cx)
+                .active_linked_session()
+                .is_some_and(|(app_type, session_id)| {
+                    app_type == linked.app_type && session_id == linked.session_id
+                })
+        })
+    });
+    let linked_session_owner = owner.clone();
     let border = tool_card_border(cx);
     let is_expanded = if options.collapse_tool_blocks {
         expanded.contains(&item.index)
@@ -2035,6 +2047,16 @@ fn render_tool(
                             }),
                     ),
             )
+            .when_some(linked_session, |view, linked| {
+                view.child(render_linked_session_bar(
+                    item.index,
+                    linked,
+                    linked_session_active,
+                    linked_session_owner,
+                    options.language,
+                    cx,
+                ))
+            })
             .when(is_expanded, |view| {
                 view.when_some(
                     tool_use
@@ -2158,6 +2180,128 @@ fn render_tool(
             .into_any_element(),
     }
     .into_any_element()
+}
+
+fn render_linked_session_bar(
+    index: usize,
+    linked: yes_core::LinkedSession,
+    active: bool,
+    owner: WeakEntity<YesSessions>,
+    language: Language,
+    cx: &App,
+) -> AnyElement {
+    let dark = cx.theme().mode.is_dark();
+    let accent = if dark {
+        hsla(210. / 360., 0.85, 0.68, 1.)
+    } else {
+        hsla(214. / 360., 0.72, 0.48, 1.)
+    };
+    let bar_bg = if dark {
+        hsla(217. / 360., 0.33, 0.17, 1.)
+    } else {
+        hsla(210. / 360., 0.40, 0.965, 1.)
+    };
+    let hover_bg = if dark {
+        hsla(217. / 360., 0.33, 0.22, 1.)
+    } else {
+        hsla(210. / 360., 0.40, 0.93, 1.)
+    };
+    let action_label = tr(
+        language,
+        if active {
+            "sessions.companionActive"
+        } else {
+            "sessions.openCompanionWindow"
+        },
+    );
+    let message_count = linked
+        .message_count
+        .map(|count| format!("{count} {}", tr(language, "sessions.messages")));
+    let click_linked = linked.clone();
+    div()
+        .id(("tool-linked-session", index))
+        .debug_selector(|| "linked-session-entry".into())
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_2()
+        .cursor_pointer()
+        .px_3()
+        .py_2()
+        .border_t_1()
+        .border_color(if active { accent } else { tool_card_border(cx) })
+        .when(active, |view| {
+            view.bg(accent.opacity(if dark { 0.14 } else { 0.09 }))
+        })
+        .when(!active, |view| view.bg(bar_bg))
+        .hover(move |style| style.bg(hover_bg))
+        .on_click(move |_, window, cx| {
+            let linked = click_linked.clone();
+            let _ = owner.update(cx, |this, cx| {
+                this.open_linked_session_window(linked, window, cx);
+            });
+        })
+        .child(Icon::new(ProviderIcon::from(linked.app_type)).size(px(14.)))
+        .child(
+            div()
+                .flex_none()
+                .rounded(px(4.))
+                .bg(cx.theme().muted)
+                .px(px(6.))
+                .py(px(1.))
+                .text_size(px(10.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(cx.theme().muted_foreground)
+                .child(tr(language, "sessions.linkedSession")),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(cx.theme().foreground)
+                .child(linked.title.clone()),
+        )
+        .when_some(message_count, |view, count| {
+            view.child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_size(px(11.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(count),
+            )
+        })
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded(px(4.))
+                .when(active, |view| {
+                    view.bg(accent.opacity(0.16)).px(px(6.)).py(px(1.))
+                })
+                .text_size(px(11.))
+                .text_color(if active {
+                    accent
+                } else {
+                    cx.theme().foreground.opacity(0.75)
+                })
+                .child(
+                    Icon::new(if active {
+                        IconName::Check
+                    } else {
+                        IconName::ExternalLink
+                    })
+                    .size(px(12.)),
+                )
+                .child(action_label),
+        )
+        .into_any_element()
 }
 
 fn subagent_string(

@@ -1,3 +1,4 @@
+mod antigravity;
 mod claude;
 mod codebuddy;
 mod codebuddy_cn;
@@ -11,6 +12,7 @@ use anyhow::Result;
 
 use crate::{AppType, Session, SessionDetail, SessionStats};
 
+pub use antigravity::AntigravityProvider;
 pub use claude::ClaudeProvider;
 pub use codebuddy::CodeBuddyProvider;
 pub use codebuddy_cn::CodeBuddyCnProvider;
@@ -154,6 +156,7 @@ impl ProviderRegistry {
             OpenCodeProvider::default().with_include_archived(include_archived_opencode),
         ));
         registry.register(Arc::new(CodexProvider::default()));
+        registry.register(Arc::new(AntigravityProvider::default()));
         registry
     }
 
