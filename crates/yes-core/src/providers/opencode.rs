@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{TimeZone as _, Utc};
@@ -6,7 +6,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    AppType, MessageType, Session, SessionDetail, SessionMessage,
+    AppType, LinkedSession, MessageType, Session, SessionDetail, SessionMessage,
     model::{SessionKind, TokenUsage, ToolOutput},
 };
 
@@ -590,6 +590,382 @@ impl OpenCodeProvider {
     }
 }
 
+#[derive(Debug, Default)]
+struct ParsedOpenCodeRun {
+    session_id: Option<String>,
+    title: Option<String>,
+    prompt: Option<String>,
+}
+
+#[derive(Debug)]
+struct LinkedSessionRow {
+    id: String,
+    directory: String,
+    title: String,
+    time_created: i64,
+    message_count: Option<usize>,
+}
+
+pub(crate) fn open_linked_db(
+    path: &Path,
+) -> Option<(Connection, Vec<(&'static str, &'static str)>)> {
+    if !path.is_file() {
+        return None;
+    }
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let tables = OpenCodeProvider::tables(&connection).ok()?;
+    if tables.is_empty() {
+        return None;
+    }
+    Some((connection, tables))
+}
+
+fn split_command_line(command_line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut chars = command_line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' | '"' => {
+                in_token = true;
+                let quote = ch;
+                while let Some(next) = chars.next() {
+                    if next == quote {
+                        break;
+                    }
+                    if quote == '"' && next == '\\' {
+                        if let Some(escaped) = chars.next() {
+                            current.push(escaped);
+                        }
+                    } else {
+                        current.push(next);
+                    }
+                }
+            }
+            '\\' => {
+                in_token = true;
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            ch if ch.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            ch => {
+                in_token = true;
+                current.push(ch);
+            }
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn non_empty_owned(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn parse_opencode_run(command_line: &str) -> Option<ParsedOpenCodeRun> {
+    let tokens = split_command_line(command_line);
+    let opencode_index = tokens.iter().position(|token| {
+        Path::new(token).file_name().and_then(|name| name.to_str()) == Some("opencode")
+    })?;
+    let mut index = opencode_index + 1;
+    while index < tokens.len() && tokens[index].starts_with('-') {
+        index += 1;
+    }
+    if tokens.get(index).map(String::as_str) != Some("run") {
+        return None;
+    }
+    index += 1;
+
+    let mut parsed = ParsedOpenCodeRun::default();
+    let mut prompt_parts = Vec::new();
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token == "--" {
+            prompt_parts.extend(tokens[index + 1..].iter().cloned());
+            break;
+        }
+        if let Some((flag, value)) = token.split_once('=')
+            && flag.starts_with('-')
+        {
+            match flag {
+                "-s" | "--session" => parsed.session_id = non_empty_owned(value),
+                "--title" => parsed.title = non_empty_owned(value),
+                _ => {}
+            }
+            index += 1;
+            continue;
+        }
+        match token.as_str() {
+            "-s" | "--session" => {
+                index += 1;
+                if let Some(value) = tokens.get(index) {
+                    parsed.session_id = non_empty_owned(value);
+                }
+            }
+            "--title" => {
+                index += 1;
+                if let Some(value) = tokens.get(index) {
+                    parsed.title = non_empty_owned(value);
+                }
+            }
+            "-m" | "--model" | "--dir" | "--format" | "--agent" | "--port" | "-f" | "--file" => {
+                index += 1;
+            }
+            token if token.starts_with('-') => {}
+            _ => prompt_parts.push(token.clone()),
+        }
+        index += 1;
+    }
+    let prompt = prompt_parts.join(" ");
+    parsed.prompt = non_empty_owned(&prompt);
+    Some(parsed)
+}
+
+fn paths_equal(left: &str, right: &str) -> bool {
+    left.trim_end_matches('/') == right.trim_end_matches('/')
+}
+
+fn row_from_linked_query(row: &rusqlite::Row<'_>) -> rusqlite::Result<LinkedSessionRow> {
+    let message_count = row.get::<_, i64>(4)?;
+    Ok(LinkedSessionRow {
+        id: row.get(0)?,
+        directory: row.get(1)?,
+        title: row.get(2)?,
+        time_created: row.get(3)?,
+        message_count: (message_count >= 0).then_some(message_count as usize),
+    })
+}
+
+fn find_session_by_id(
+    conn: &Connection,
+    tables: &[(&str, &str)],
+    session_id: &str,
+) -> Option<LinkedSessionRow> {
+    for (table, messages) in tables {
+        let row = conn
+            .query_row(
+                &format!(
+                    "SELECT s.id, COALESCE(s.directory, ''), COALESCE(s.title, ''), s.time_created, \
+                     (SELECT COUNT(*) FROM {messages} m WHERE m.session_id = s.id) \
+                     FROM {table} s WHERE s.id = ?1 LIMIT 1"
+                ),
+                params![session_id],
+                row_from_linked_query,
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if row.is_some() {
+            return row;
+        }
+    }
+    None
+}
+
+fn candidate_sessions(
+    conn: &Connection,
+    tables: &[(&str, &str)],
+    timestamp_ms: i64,
+) -> Vec<LinkedSessionRow> {
+    let start = timestamp_ms.saturating_sub(5000);
+    let end = timestamp_ms.saturating_add(180_000);
+    let mut candidates = Vec::new();
+    for (table, messages) in tables {
+        let Ok(mut statement) = conn.prepare(&format!(
+            "SELECT s.id, COALESCE(s.directory, ''), COALESCE(s.title, ''), s.time_created, \
+             (SELECT COUNT(*) FROM {messages} m WHERE m.session_id = s.id) \
+             FROM {table} s WHERE s.time_created BETWEEN ?1 AND ?2"
+        )) else {
+            continue;
+        };
+        let Ok(rows) = statement.query_map(params![start, end], row_from_linked_query) else {
+            continue;
+        };
+        candidates.extend(rows.flatten());
+    }
+    candidates
+}
+
+fn json_message_text(data: &Value) -> Option<String> {
+    if let Some(text) = data.get("text").and_then(Value::as_str)
+        && !text.trim().is_empty()
+    {
+        return Some(text.to_owned());
+    }
+    let content = data.get("content")?.as_array()?;
+    let text = content
+        .iter()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn first_user_message_text(
+    conn: &Connection,
+    sessions_table: &str,
+    session_id: &str,
+) -> Option<String> {
+    if sessions_table == "session_v2" {
+        let row = conn
+            .query_row(
+                "SELECT id, data FROM session_message \
+                 WHERE session_id = ?1 AND type = 'user' ORDER BY seq ASC LIMIT 1",
+                params![session_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        let (message_id, source) = row;
+        let data: Value = serde_json::from_str(&source).unwrap_or(Value::Null);
+        if let Some(text) = json_message_text(&data) {
+            return Some(text);
+        }
+        let mut statement = conn
+            .prepare(
+                "SELECT data FROM session_part \
+                 WHERE session_id = ?1 AND message_id = ?2 ORDER BY ordinal ASC",
+            )
+            .ok()?;
+        let rows = statement
+            .query_map(params![session_id, message_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .ok()?;
+        let mut parts = Vec::new();
+        for source in rows.flatten() {
+            let part: Value = serde_json::from_str(&source).unwrap_or(Value::Null);
+            if part.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(text) = part.get("text").and_then(Value::as_str)
+                && !text.trim().is_empty()
+            {
+                parts.push(text.to_owned());
+            }
+        }
+        return (!parts.is_empty()).then(|| parts.join("\n\n"));
+    }
+
+    let mut statement = conn
+        .prepare("SELECT id, data FROM message WHERE session_id = ?1 ORDER BY time_created ASC")
+        .ok()?;
+    let rows = statement
+        .query_map(params![session_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .ok()?;
+    for row in rows.flatten() {
+        let (message_id, source) = row;
+        let data: Value = serde_json::from_str(&source).unwrap_or(Value::Null);
+        if data.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let mut parts = Vec::new();
+        if let Ok(mut part_statement) = conn.prepare(
+            "SELECT data FROM part WHERE session_id = ?1 AND message_id = ?2 ORDER BY time_created ASC",
+        ) && let Ok(part_rows) = part_statement
+            .query_map(params![session_id, message_id], |row| row.get::<_, String>(0))
+        {
+            for part_source in part_rows.flatten() {
+                let part: Value = serde_json::from_str(&part_source).unwrap_or(Value::Null);
+                if part.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(text) = part.get("text").and_then(Value::as_str)
+                    && !text.trim().is_empty()
+                {
+                    parts.push(text.to_owned());
+                }
+            }
+        }
+        if parts.is_empty()
+            && let Some(text) = json_message_text(&data)
+        {
+            return Some(text);
+        }
+        if !parts.is_empty() {
+            return Some(parts.join("\n\n"));
+        }
+    }
+    None
+}
+
+fn prompt_prefix_matches(prompt: &str, first_user_message: &str) -> bool {
+    let prompt = prompt.trim();
+    let first_user_message = first_user_message.trim();
+    if prompt.is_empty() || first_user_message.is_empty() {
+        return false;
+    }
+    first_user_message.starts_with(prompt) || prompt.starts_with(first_user_message)
+}
+
+pub(crate) fn find_linked_opencode_session_with_conn(
+    conn: &Connection,
+    tables: &[(&str, &str)],
+    command_line: &str,
+    workspace_path: Option<&str>,
+    timestamp_ms: i64,
+) -> Option<LinkedSession> {
+    let parsed = parse_opencode_run(command_line)?;
+    if let Some(session_id) = parsed.session_id.as_deref() {
+        let row = find_session_by_id(conn, tables, session_id)?;
+        return Some(LinkedSession {
+            app_type: AppType::OpenCode,
+            session_id: row.id,
+            title: row.title,
+            message_count: row.message_count,
+        });
+    }
+
+    let mut candidates = candidate_sessions(conn, tables, timestamp_ms);
+    if let Some(workspace_path) = workspace_path
+        && !workspace_path.trim().is_empty()
+    {
+        candidates.retain(|row| paths_equal(&row.directory, workspace_path));
+    }
+    let mut best: Option<(LinkedSessionRow, bool, bool, u64)> = None;
+    for row in candidates {
+        let title_matches = parsed
+            .title
+            .as_deref()
+            .is_some_and(|title| row.title == title);
+        let prompt_matches = parsed.prompt.as_deref().is_some_and(|prompt| {
+            tables.iter().any(|(sessions, _)| {
+                first_user_message_text(conn, sessions, &row.id)
+                    .is_some_and(|text| prompt_prefix_matches(prompt, &text))
+            })
+        });
+        let distance = row.time_created.abs_diff(timestamp_ms);
+        let better = match &best {
+            None => true,
+            Some((_, best_title, best_prompt, best_distance)) => {
+                (title_matches, prompt_matches) > (*best_title, *best_prompt)
+                    || ((title_matches, prompt_matches) == (*best_title, *best_prompt)
+                        && distance < *best_distance)
+            }
+        };
+        if better {
+            best = Some((row, title_matches, prompt_matches, distance));
+        }
+    }
+    let (row, _, _, _) = best?;
+    Some(LinkedSession {
+        app_type: AppType::OpenCode,
+        session_id: row.id,
+        title: row.title,
+        message_count: row.message_count,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1089,5 +1465,148 @@ mod tests {
         assert_eq!(detail.session.last_message, "Final answer");
         drop(connection);
         std::fs::remove_file(path).unwrap();
+    }
+
+    fn linked_session_db() -> (
+        tempfile::TempDir,
+        Connection,
+        Vec<(&'static str, &'static str)>,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let connection = Connection::open(temp.path().join("opencode.db")).unwrap();
+        connection
+            .execute_batch(
+                r#"
+            CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER, parent_id TEXT);
+            CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+            CREATE TABLE part (session_id TEXT, message_id TEXT, time_created INTEGER, data TEXT);
+            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER, parent_id TEXT);
+            CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+            "#,
+            )
+            .unwrap();
+        let tables = OpenCodeProvider::tables(&connection).unwrap();
+        (temp, connection, tables)
+    }
+
+    #[test]
+    fn linked_session_resolves_explicit_session_flag() {
+        let (_temp, connection, tables) = linked_session_db();
+        connection
+            .execute_batch(
+                r#"
+            INSERT INTO session_v2 VALUES
+                ('ses_explicit', '/tmp/project', 'Explicit title', 1, 2, NULL, NULL),
+                ('ses_other', '/tmp/project', 'Other title', 100000, 100001, NULL, NULL);
+            INSERT INTO session_message VALUES
+                ('msg-1', 'ses_explicit', 'user', 1, 1, '{"text":"do the thing"}'),
+                ('msg-2', 'ses_explicit', 'assistant', 2, 2, '{"content":[{"type":"text","text":"done"}]}'),
+                ('msg-3', 'ses_other', 'user', 1, 100000, '{"text":"do the thing"}');
+            "#,
+            )
+            .unwrap();
+        let linked = find_linked_opencode_session_with_conn(
+            &connection,
+            &tables,
+            "opencode run -s ses_explicit \"do the thing\"",
+            Some("/tmp/somewhere-else"),
+            100_000,
+        )
+        .unwrap();
+        assert_eq!(linked.app_type, AppType::OpenCode);
+        assert_eq!(linked.session_id, "ses_explicit");
+        assert_eq!(linked.title, "Explicit title");
+        assert_eq!(linked.message_count, Some(2));
+
+        let linked = find_linked_opencode_session_with_conn(
+            &connection,
+            &tables,
+            "opencode run --session=ses_other --title \"Ignored title\" \"do the thing\"",
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(linked.session_id, "ses_other");
+        assert_eq!(linked.message_count, Some(1));
+    }
+
+    #[test]
+    fn linked_session_resolves_timestamp_directory_and_prompt_match() {
+        let (_temp, connection, tables) = linked_session_db();
+        connection
+            .execute_batch(
+                r#"
+            INSERT INTO session_v2 VALUES
+                ('ses_wrong_dir', '/tmp/other', 'Deploy', 100000, 100001, NULL, NULL),
+                ('ses_closer', '/tmp/project', 'Something else', 101000, 101001, NULL, NULL),
+                ('ses_prompt', '/tmp/project', 'Untitled', 105000, 105001, NULL, NULL),
+                ('ses_too_old', '/tmp/project', 'Deploy', 1, 2, NULL, NULL);
+            INSERT INTO session_message VALUES
+                ('m1', 'ses_wrong_dir', 'user', 1, 100000, '{"text":"Please deploy the app now"}'),
+                ('m2', 'ses_closer', 'user', 1, 101000, '{"text":"unrelated request"}'),
+                ('m3', 'ses_prompt', 'user', 1, 105000, '{"text":"Please deploy the app now"}'),
+                ('m4', 'ses_too_old', 'user', 1, 1, '{"text":"Please deploy the app now"}');
+            "#,
+            )
+            .unwrap();
+        let linked = find_linked_opencode_session_with_conn(
+            &connection,
+            &tables,
+            "opencode run -m gpt-5 --dir /tmp/project --format json \"Please deploy the app\"",
+            Some("/tmp/project/"),
+            100_000,
+        )
+        .unwrap();
+        assert_eq!(linked.session_id, "ses_prompt");
+        assert_eq!(linked.title, "Untitled");
+        assert_eq!(linked.message_count, Some(1));
+
+        let linked = find_linked_opencode_session_with_conn(
+            &connection,
+            &tables,
+            "opencode run --title \"Something else\" \"unrelated\"",
+            Some("/tmp/project"),
+            100_000,
+        )
+        .unwrap();
+        assert_eq!(linked.session_id, "ses_closer");
+    }
+
+    #[test]
+    fn linked_session_ignores_non_run_commands_and_missing_db() {
+        let (_temp, connection, tables) = linked_session_db();
+        connection
+            .execute_batch(
+                r#"
+            INSERT INTO session_v2 VALUES
+                ('ses_1', '/tmp/project', 'Title', 100000, 100001, NULL, NULL);
+            INSERT INTO session_message VALUES
+                ('m1', 'ses_1', 'user', 1, 100000, '{"text":"hello"}');
+            "#,
+            )
+            .unwrap();
+        for command in [
+            "opencode --help",
+            "opencode --version",
+            "opencode models",
+            "ls -la",
+        ] {
+            assert!(
+                find_linked_opencode_session_with_conn(
+                    &connection,
+                    &tables,
+                    command,
+                    None,
+                    100_000,
+                )
+                .is_none(),
+                "expected no link for {command}"
+            );
+        }
+        let missing = tempfile::tempdir()
+            .unwrap()
+            .path()
+            .join("missing-opencode.db");
+        assert!(open_linked_db(&missing).is_none());
     }
 }

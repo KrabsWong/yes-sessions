@@ -11,8 +11,8 @@ pub mod usage;
 pub mod workspace;
 
 pub use model::{
-    AppType, AttachmentSource, MessageType, Session, SessionAttachment, SessionDetail,
-    SessionMessage, SessionStats,
+    AppType, AttachmentSource, LinkedSession, MessageType, Session, SessionAttachment,
+    SessionDetail, SessionMessage, SessionStats,
 };
 pub use providers::{ProviderRegistry, SessionProvider};
 pub use settings::{

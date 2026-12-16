@@ -28,8 +28,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yes_core::mermaid::{ContentSegment, split_mermaid_blocks};
 use yes_core::{
-    AppSettings, AppType, ChatLayout, Language, PreferredTerminal, ProviderRegistry, Session,
-    SessionDetail, SessionProvider, SettingsStore, ThemePreference,
+    AppSettings, AppType, ChatLayout, Language, LinkedSession, PreferredTerminal, ProviderRegistry,
+    Session, SessionDetail, SessionProvider, SettingsStore, ThemePreference,
     terminal::{TerminalInfo, resume_session, terminal_info},
 };
 
@@ -481,13 +481,39 @@ pub struct YesSessions {
     detail_generation: u64,
     detail_source_signature: Option<DetailSourceSignature>,
     refreshing_detail: bool,
+    companion_mode: bool,
+    companion_window: Option<(
+        WindowHandle<gpui_kit::component::Root>,
+        WeakEntity<YesSessions>,
+    )>,
+    active_linked_session: Option<(AppType, String)>,
 }
 
 impl YesSessions {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_session(window, cx, false, None, None)
+    }
+
+    pub fn new_companion(
+        app_type: AppType,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_session(window, cx, true, Some(app_type), Some(session_id))
+    }
+
+    fn new_with_session(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        companion_mode: bool,
+        companion_app: Option<AppType>,
+        companion_session: Option<String>,
+    ) -> Self {
         let settings_store = SettingsStore::new(SettingsStore::default_path());
         let settings = settings_store.load();
-        let selected_app = settings.default_app.unwrap_or(AppType::CodeBuddy);
+        let selected_app =
+            companion_app.unwrap_or_else(|| settings.default_app.unwrap_or(AppType::CodeBuddy));
         let terminal_info = terminal_info(settings.preferred_terminal);
         Self::configure_theme(settings.theme, window, cx);
         let mut this = Self {
@@ -550,6 +576,9 @@ impl YesSessions {
             detail_generation: 0,
             detail_source_signature: None,
             refreshing_detail: false,
+            companion_mode,
+            companion_window: None,
+            active_linked_session: None,
         };
         cx.observe_window_appearance(window, |this, window, cx| {
             // AppKit may report appearance again when restoring/activating a window.
@@ -567,9 +596,186 @@ impl YesSessions {
         this.root_focus.focus(window, cx);
         this.observe_conversation_scroll(cx);
         crate::commands::update_menus(this.settings.language, cx);
-        this.load_sessions(cx);
-        this.start_live_refresh(cx);
+        if companion_mode {
+            if let Some(session_id) = companion_session {
+                this.load_companion_session(selected_app, session_id, cx);
+            }
+        } else {
+            this.load_sessions(cx);
+            this.start_live_refresh(cx);
+        }
         this
+    }
+
+    pub fn active_linked_session(&self) -> Option<(AppType, &str)> {
+        self.active_linked_session
+            .as_ref()
+            .map(|(app_type, session_id)| (*app_type, session_id.as_str()))
+    }
+
+    pub fn load_companion_session(
+        &mut self,
+        app_type: AppType,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_app = app_type;
+        self.reset_detail(cx);
+        self.selected_session_id = Some(session_id.clone());
+        self.loading_detail = true;
+        let generation = self.detail_generation;
+        let Some(provider) = self.registry.get(app_type) else {
+            self.loading_detail = false;
+            self.error = Some("Provider is not available".into());
+            cx.notify();
+            return;
+        };
+        let task = cx.background_executor().spawn(async move {
+            provider
+                .session_detail_with_usage(&session_id)
+                .map_err(|error| error.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let Some(this) = this.upgrade() else { return };
+            this.update(cx, |this, cx| {
+                if this.detail_generation != generation {
+                    return;
+                }
+                this.loading_detail = false;
+                match result {
+                    Ok(Some(detail)) => {
+                        let count = conversation_turn_count(&detail.messages, this.selected_app);
+                        this.navigator_active_message =
+                            detail.messages.iter().position(is_navigable_user_message);
+                        this.detail = Some(Arc::new(detail));
+                        this.conversation_state.update(cx, |state, cx| {
+                            state.reset(count, cx);
+                            if count > 0 {
+                                let _ = state.scroll_to_item(0, cx);
+                            }
+                        });
+                    }
+                    Ok(None) => this.error = Some("Session was not found".into()),
+                    Err(error) => this.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_linked_session_window(
+        &mut self,
+        linked: LinkedSession,
+        main_window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_linked_session = Some((linked.app_type, linked.session_id.clone()));
+        let title = if linked.title.trim().is_empty() {
+            tr(self.settings.language, "sessions.linkedSession").to_owned()
+        } else {
+            linked.title.clone()
+        };
+        if let Some((handle, view_weak)) = self.companion_window.clone() {
+            let loaded = view_weak
+                .update(cx, |view, cx| {
+                    view.load_companion_session(linked.app_type, linked.session_id.clone(), cx);
+                })
+                .is_ok();
+            if loaded
+                && handle
+                    .update(cx, |_, window, _| {
+                        window.set_window_title(&title);
+                        window.activate_window();
+                    })
+                    .is_ok()
+            {
+                cx.notify();
+                return;
+            }
+            self.companion_window = None;
+        }
+
+        let main_bounds = main_window.bounds();
+        let width = px(620.0);
+        let height = main_bounds.size.height.max(px(560.0));
+        let displays = cx.displays();
+        let display_bounds = displays
+            .iter()
+            .map(|display| display.visible_bounds())
+            .find(|bounds| bounds.contains(&main_bounds.center()))
+            .or_else(|| cx.primary_display().map(|display| display.visible_bounds()))
+            .or_else(|| displays.first().map(|display| display.visible_bounds()));
+        let companion_bounds = if let Some(display) = display_bounds {
+            let gap = px(12.0);
+            let right_x = main_bounds.origin.x + main_bounds.size.width + gap;
+            let left_x = main_bounds.origin.x - width - gap;
+            let max_x = (display.right() - width).max(display.left());
+            let x = if right_x + width <= display.right() {
+                right_x
+            } else if left_x >= display.left() {
+                left_x
+            } else {
+                right_x.min(max_x).max(display.left())
+            };
+            let max_y = (display.bottom() - height).max(display.top());
+            let y = main_bounds.origin.y.max(display.top()).min(max_y);
+            Bounds::new(point(x, y), size(width, height))
+        } else {
+            Bounds::new(
+                point(
+                    main_bounds.origin.x + main_bounds.size.width + px(12.0),
+                    main_bounds.origin.y,
+                ),
+                size(width, height),
+            )
+        };
+
+        let app_type = linked.app_type;
+        let session_id = linked.session_id.clone();
+        let title_for_window = title.clone();
+        let weak_slot: std::rc::Rc<std::cell::RefCell<Option<WeakEntity<YesSessions>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let weak_slot_in = weak_slot.clone();
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(companion_bounds)),
+                window_min_size: Some(size(px(460.0), px(480.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(title.into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(14.0), px(18.0))),
+                }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                let view = cx
+                    .new(|cx| YesSessions::new_companion(app_type, session_id.clone(), window, cx));
+                *weak_slot_in.borrow_mut() = Some(view.downgrade());
+                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
+            },
+        );
+        cx.spawn(async move |this, cx| match open_task.await {
+            Ok(handle) => {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.set_window_title(&title_for_window);
+                    window.activate_window();
+                });
+                let weak = weak_slot.borrow_mut().take();
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(weak) = weak {
+                        this.companion_window = Some((handle, weak));
+                        cx.notify();
+                    }
+                });
+            }
+            Err(error) => {
+                eprintln!("Unable to open companion window: {error}");
+            }
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(crate) fn sync_navigator_message(
@@ -808,11 +1014,19 @@ impl YesSessions {
         let Some(provider) = self.registry.get(self.selected_app) else {
             return;
         };
-        let task = cx
-            .background_executor()
-            .spawn(async move { provider.sessions().map_err(|error| error.to_string()) });
+        let task = cx.background_executor().spawn(async move {
+            if let Ok(Some(fast)) = provider.fast_sessions()
+                && !fast.is_empty()
+            {
+                return (Ok(fast), true);
+            }
+            (
+                provider.sessions().map_err(|error| error.to_string()),
+                false,
+            )
+        });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (result, needs_full_refresh) = task.await;
             let Some(this) = this.upgrade() else { return };
             this.update(cx, |this, cx| {
                 if this.sessions_generation != generation {
@@ -836,6 +1050,9 @@ impl YesSessions {
                             .cloned()
                         {
                             this.select_session(first.id, cx);
+                        }
+                        if needs_full_refresh {
+                            this.refresh_sessions(cx);
                         }
                     }
                     Err(error) => this.error = Some(error),
@@ -954,6 +1171,10 @@ impl YesSessions {
     }
 
     fn load_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        if self.companion_mode {
+            self.load_companion_session(self.selected_app, session_id, cx);
+            return;
+        }
         let ancestors = ancestor_session_ids(&self.sessions, &session_id);
         for parent_id in &ancestors {
             self.expanded_parents.insert(parent_id.clone());
@@ -2976,6 +3197,159 @@ impl YesSessions {
             .detach();
     }
 
+    fn render_companion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(error) = self.error.take() {
+            window.defer(cx, move |window, cx| {
+                window.push_notification(Notification::error(error).id::<YesSessions>(), cx);
+            });
+        }
+        if window.focused(cx).is_none() {
+            self.root_focus.focus(window, cx);
+        }
+        let language = self.settings.language;
+        let detail = self.detail.clone();
+        let title = detail
+            .as_ref()
+            .map(|detail| {
+                if detail.session.first_message.is_empty() {
+                    detail.session.file_name.clone()
+                } else {
+                    detail.session.first_message.clone()
+                }
+            })
+            .unwrap_or_else(|| tr(language, "sessions.loadingDetail").to_owned());
+        let directory = detail
+            .as_ref()
+            .and_then(|detail| detail.session.directory.as_ref())
+            .map(|directory| detail_directory_label(directory));
+        let model = detail.as_ref().and_then(|detail| {
+            detail
+                .messages
+                .iter()
+                .rev()
+                .find_map(|message| message.model.clone().filter(|model| !model.is_empty()))
+        });
+        let usage = detail.as_ref().and_then(|detail| {
+            detail.subtree_usage.clone().or_else(|| {
+                yes_core::model::TokenUsage::aggregate(
+                    detail
+                        .messages
+                        .iter()
+                        .filter_map(|message| message.usage.as_ref()),
+                )
+            })
+        });
+        let header = div()
+            .min_h(px(50.))
+            .flex_none()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .pl(px(88.))
+            .pr_4()
+            .py_2()
+            .border_b_1()
+            .border_color(cx.theme().border.opacity(0.5))
+            .bg(cx.theme().background)
+            .child(Icon::new(ProviderIcon::from(self.selected_app)).size(px(16.)))
+            .child(
+                div()
+                    .min_h(px(42.))
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child(title),
+                    ),
+            );
+        let metadata_bar = (directory.is_some() || model.is_some() || usage.is_some()).then(|| {
+            div()
+                .flex_none()
+                .w_full()
+                .flex()
+                .items_center()
+                .min_w_0()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .border_b_1()
+                .border_color(cx.theme().border.opacity(0.5))
+                .text_size(px(11.))
+                .text_color(cx.theme().muted_foreground)
+                .when_some(directory, |view, directory| {
+                    view.child(div().min_w_0().truncate().child(directory))
+                })
+                .when_some(model, |view, model| {
+                    view.child(
+                        div()
+                            .flex_none()
+                            .rounded(px(4.))
+                            .bg(cx.theme().muted)
+                            .px(px(5.))
+                            .py(px(1.))
+                            .text_size(px(10.))
+                            .text_color(cx.theme().foreground.opacity(0.78))
+                            .child(model),
+                    )
+                })
+                .when_some(usage, |view, usage| {
+                    view.child(crate::token_usage::render_compact(
+                        ("companion-token-usage", 0usize),
+                        &usage,
+                        language,
+                        cx,
+                    ))
+                })
+        });
+        div()
+            .id("yes-sessions-root")
+            .debug_selector(|| "yes-sessions-root".into())
+            .track_focus(&self.root_focus)
+            .when(
+                self.root_focus.is_focused(window) && self.detail.is_some(),
+                |view| view.key_context("SessionNavigation"),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::commands::ScrollSessionToTop, _, cx| {
+                    this.conversation_state.update(cx, |state, cx| {
+                        state.scroll_to_item(0, cx);
+                    });
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::commands::ScrollSessionToBottom, _, cx| {
+                    this.unread_message_count = 0;
+                    this.conversation_state
+                        .update(cx, |state, cx| state.scroll_to_end(cx));
+                    cx.notify();
+                }),
+            )
+            .relative()
+            .v_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(header)
+            .when_some(metadata_bar, |view, metadata_bar| view.child(metadata_bar))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .p_4()
+                    .child(self.render_detail(window, cx)),
+            )
+            .into_any_element()
+    }
+
     fn render_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let language = self.settings.language;
         if self.loading_detail {
@@ -3105,221 +3479,237 @@ impl YesSessions {
             .min_w_0()
             .v_flex()
             .min_h_0()
-            .child(
-                div()
-                    .flex_none()
-                    .min_w_0()
-                    .p_4()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .v_flex()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .items_start()
-                            .gap_2()
-                            .when_some(parent_id, |view, parent_id| {
-                                view.child(
-                                    Button::new("back-to-parent")
-                                        .debug_selector(|| "back-to-parent".into())
-                                        .accessibility_label(tr(language, "sessions.backToParent"))
-                                        .tooltip(tr(language, "sessions.backToParent"))
-                                        .ghost()
-                                        .compact()
-                                        .flex_none()
-                                        .size(px(24.))
-                                        .icon(Icon::new(IconName::ArrowLeft).size(px(16.)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_sub_agent(&parent_id, cx)
-                                        })),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_start()
-                                    .gap_1()
-                                    .child(
-                                        self.metadata_button(
-                                            "copy-session-id",
-                                            "sessions.sessionId",
-                                            session.id.clone(),
-                                            Some(Icon::empty().path("icons/session-id.svg")),
-                                            None,
-                                            cx,
-                                        )
-                                        .flex_none()
-                                        .w(px(16.))
-                                        .px_0(),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(px(16.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .overflow_hidden()
-                                            .child(title_view),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div().mt_2().v_flex().gap_1().child(
+            .when(!self.companion_mode, |view| {
+                view.child(
+                    div()
+                        .flex_none()
+                        .min_w_0()
+                        .p_4()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .v_flex()
+                        .child(
                             div()
-                                .debug_selector(|| "session-metadata-toolbar".into())
-                                .flex()
-                                .items_center()
                                 .min_w_0()
-                                .gap_1()
-                                .when(
-                                    session.kind == yes_core::model::SessionKind::Subagent,
-                                    |view| {
-                                        view.child(
-                                            div()
-                                                .debug_selector(|| "session-agent-badge".into())
-                                                .flex_none()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .rounded(px(4.))
-                                                .bg(if cx.theme().mode.is_dark() {
-                                                    rgb(0x292338).into()
-                                                } else {
-                                                    hsla(270. / 360., 0.67, 0.94, 1.)
-                                                })
-                                                .px_2()
-                                                .h(px(24.))
-                                                .text_size(px(12.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if cx.theme().mode.is_dark() {
-                                                    rgb(0xc4b5d9).into()
-                                                } else {
-                                                    hsla(270. / 360., 0.67, 0.42, 1.)
-                                                })
-                                                .child(Icon::new(IconName::Bot).size(px(14.)))
-                                                .child(tr(language, "sessions.subAgent"))
-                                                .when_some(agent_type, |view, agent_type| {
-                                                    view.child(format!(" · {agent_type}"))
-                                                }),
-                                        )
-                                    },
-                                )
-                                .when_some(session.directory.as_ref(), |view, directory| {
-                                    let label = detail_directory_label(directory);
+                                .flex()
+                                .items_start()
+                                .gap_2()
+                                .when_some(parent_id, |view, parent_id| {
                                     view.child(
-                                        self.metadata_button(
-                                            "copy-session-directory",
-                                            "sessions.work",
-                                            directory.display().to_string(),
-                                            None,
-                                            Some(label),
-                                            cx,
-                                        )
-                                        .min_w_0()
-                                        .flex_shrink_1()
-                                        .max_w(relative(0.65)),
-                                    )
-                                })
-                                .when(session.directory.is_some(), |view| {
-                                    view.child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(px(12.))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child("/"),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .debug_selector(|| "session-updated-date".into())
-                                        .flex_none()
-                                        .flex()
-                                        .items_center()
-                                        .h(px(24.))
-                                        .text_size(px(12.))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(updated_date),
-                                )
-                                .when_some(usage.as_ref(), |view, usage| {
-                                    view.child(div().ml_2().min_w_0().child(
-                                        crate::token_usage::render(
-                                            "session-token-usage",
-                                            usage,
-                                            language,
-                                            cx,
-                                        ),
-                                    ))
-                                })
-                                .child(div().flex_1())
-                                .when(export_provider.is_some(), |view| {
-                                    view.child(
-                                        Button::new("export-session")
+                                        Button::new("back-to-parent")
+                                            .debug_selector(|| "back-to-parent".into())
+                                            .accessibility_label(tr(
+                                                language,
+                                                "sessions.backToParent",
+                                            ))
+                                            .tooltip(tr(language, "sessions.backToParent"))
                                             .ghost()
                                             .compact()
                                             .flex_none()
                                             .size(px(24.))
-                                            .icon(Icon::new(IconName::ExternalLink).size(px(15.)))
-                                            .tooltip(tr(language, "export.button"))
-                                            .accessibility_label(tr(language, "export.button"))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                if let Some(provider) = export_provider.clone() {
-                                                    this.export_session(
-                                                        export_detail.clone(),
-                                                        export_sessions.clone(),
-                                                        provider,
-                                                        export_options,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
+                                            .icon(Icon::new(IconName::ArrowLeft).size(px(16.)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_sub_agent(&parent_id, cx)
                                             })),
                                     )
                                 })
-                                .when(
-                                    session.kind != yes_core::model::SessionKind::Subagent
-                                        && !matches!(
-                                            session.app_type,
-                                            AppType::CodeBuddyCn | AppType::WorkBuddy
-                                        ),
-                                    |view| {
-                                        view.child(
-                                            Button::new("resume-session")
-                                                .flex_none()
-                                                .custom(
-                                                    ButtonCustomVariant::new(cx)
-                                                        .color(cx.theme().foreground)
-                                                        .foreground(cx.theme().background)
-                                                        .hover(cx.theme().foreground.opacity(0.9))
-                                                        .active(
-                                                            cx.theme().foreground.opacity(0.82),
-                                                        ),
-                                                )
-                                                .compact()
-                                                .h(px(24.))
-                                                .px_2()
-                                                .text_size(px(10.))
-                                                .icon(IconName::Play)
-                                                .label(tr(language, "sessions.resume"))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Err(error) = resume_session(
-                                                        resume_app,
-                                                        &resume_session_id,
-                                                        resume_dir.as_deref(),
-                                                        terminal,
-                                                    ) {
-                                                        this.error = Some(error.to_string());
-                                                        cx.notify();
-                                                    }
-                                                })),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_start()
+                                        .gap_1()
+                                        .child(
+                                            self.metadata_button(
+                                                "copy-session-id",
+                                                "sessions.sessionId",
+                                                session.id.clone(),
+                                                Some(Icon::empty().path("icons/session-id.svg")),
+                                                None,
+                                                cx,
+                                            )
+                                            .flex_none()
+                                            .w(px(16.))
+                                            .px_0(),
                                         )
-                                    },
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(px(16.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .overflow_hidden()
+                                                .child(title_view),
+                                        ),
                                 ),
+                        )
+                        .child(
+                            div().mt_2().v_flex().gap_1().child(
+                                div()
+                                    .debug_selector(|| "session-metadata-toolbar".into())
+                                    .flex()
+                                    .items_center()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .when(
+                                        session.kind == yes_core::model::SessionKind::Subagent,
+                                        |view| {
+                                            view.child(
+                                                div()
+                                                    .debug_selector(|| "session-agent-badge".into())
+                                                    .flex_none()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .rounded(px(4.))
+                                                    .bg(if cx.theme().mode.is_dark() {
+                                                        rgb(0x292338).into()
+                                                    } else {
+                                                        hsla(270. / 360., 0.67, 0.94, 1.)
+                                                    })
+                                                    .px_2()
+                                                    .h(px(24.))
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if cx.theme().mode.is_dark() {
+                                                        rgb(0xc4b5d9).into()
+                                                    } else {
+                                                        hsla(270. / 360., 0.67, 0.42, 1.)
+                                                    })
+                                                    .child(Icon::new(IconName::Bot).size(px(14.)))
+                                                    .child(tr(language, "sessions.subAgent"))
+                                                    .when_some(agent_type, |view, agent_type| {
+                                                        view.child(format!(" · {agent_type}"))
+                                                    }),
+                                            )
+                                        },
+                                    )
+                                    .when_some(session.directory.as_ref(), |view, directory| {
+                                        let label = detail_directory_label(directory);
+                                        view.child(
+                                            self.metadata_button(
+                                                "copy-session-directory",
+                                                "sessions.work",
+                                                directory.display().to_string(),
+                                                None,
+                                                Some(label),
+                                                cx,
+                                            )
+                                            .min_w_0()
+                                            .flex_shrink_1()
+                                            .max_w(relative(0.65)),
+                                        )
+                                    })
+                                    .when(session.directory.is_some(), |view| {
+                                        view.child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(px(12.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("/"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .debug_selector(|| "session-updated-date".into())
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .h(px(24.))
+                                            .text_size(px(12.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(updated_date),
+                                    )
+                                    .when_some(usage.as_ref(), |view, usage| {
+                                        view.child(div().ml_2().min_w_0().child(
+                                            crate::token_usage::render(
+                                                "session-token-usage",
+                                                usage,
+                                                language,
+                                                cx,
+                                            ),
+                                        ))
+                                    })
+                                    .child(div().flex_1())
+                                    .when(export_provider.is_some(), |view| {
+                                        view.child(
+                                            Button::new("export-session")
+                                                .ghost()
+                                                .compact()
+                                                .flex_none()
+                                                .size(px(24.))
+                                                .icon(
+                                                    Icon::new(IconName::ExternalLink).size(px(15.)),
+                                                )
+                                                .tooltip(tr(language, "export.button"))
+                                                .accessibility_label(tr(language, "export.button"))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        if let Some(provider) =
+                                                            export_provider.clone()
+                                                        {
+                                                            this.export_session(
+                                                                export_detail.clone(),
+                                                                export_sessions.clone(),
+                                                                provider,
+                                                                export_options,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    },
+                                                )),
+                                        )
+                                    })
+                                    .when(
+                                        session.kind != yes_core::model::SessionKind::Subagent
+                                            && !matches!(
+                                                session.app_type,
+                                                AppType::CodeBuddyCn | AppType::WorkBuddy
+                                            ),
+                                        |view| {
+                                            view.child(
+                                                Button::new("resume-session")
+                                                    .flex_none()
+                                                    .custom(
+                                                        ButtonCustomVariant::new(cx)
+                                                            .color(cx.theme().foreground)
+                                                            .foreground(cx.theme().background)
+                                                            .hover(
+                                                                cx.theme().foreground.opacity(0.9),
+                                                            )
+                                                            .active(
+                                                                cx.theme().foreground.opacity(0.82),
+                                                            ),
+                                                    )
+                                                    .compact()
+                                                    .h(px(24.))
+                                                    .px_2()
+                                                    .text_size(px(10.))
+                                                    .icon(IconName::Play)
+                                                    .label(tr(language, "sessions.resume"))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if let Err(error) = resume_session(
+                                                                resume_app,
+                                                                &resume_session_id,
+                                                                resume_dir.as_deref(),
+                                                                terminal,
+                                                            ) {
+                                                                this.error =
+                                                                    Some(error.to_string());
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    )),
+                                            )
+                                        },
+                                    ),
+                            ),
                         ),
-                    ),
-            )
+                )
+            })
             .child(
                 div()
                     .relative()
@@ -4235,6 +4625,9 @@ impl YesSessions {
 
 impl Render for YesSessions {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.companion_mode {
+            return self.render_companion(window, cx);
+        }
         if let Some(error) = self.error.take() {
             // Root owns the notification layer; update it after this render completes.
             window.defer(cx, move |window, cx| {
@@ -4439,6 +4832,7 @@ impl Render for YesSessions {
             .when(self.settings_open, |view| {
                 view.child(self.render_settings(cx))
             })
+            .into_any_element()
     }
 }
 

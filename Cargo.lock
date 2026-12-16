@@ -10005,6 +10005,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "walkdir 3.1.0",
 ]
 
