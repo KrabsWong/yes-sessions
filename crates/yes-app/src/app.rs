@@ -28,8 +28,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yes_core::mermaid::{ContentSegment, split_mermaid_blocks};
 use yes_core::{
-    AppSettings, AppType, ChatLayout, Language, LinkedSession, PreferredTerminal, ProviderRegistry,
-    Session, SessionDetail, SessionProvider, SettingsStore, ThemePreference,
+    AppSettings, AppType, ChatLayout, ContentWidth, Language, LinkedSession, PreferredTerminal,
+    ProviderRegistry, Session, SessionDetail, SessionProvider, SettingsStore, ThemePreference,
     terminal::{TerminalInfo, resume_session, terminal_info},
 };
 
@@ -1498,6 +1498,14 @@ impl YesSessions {
 
     fn set_chat_layout(&mut self, layout: ChatLayout, cx: &mut Context<Self>) {
         self.settings.chat_layout = layout;
+        self.save_settings();
+        self.conversation_state
+            .update(cx, |state, cx| state.remeasure(cx));
+        cx.notify();
+    }
+
+    fn set_content_width(&mut self, width: ContentWidth, cx: &mut Context<Self>) {
+        self.settings.content_width = width;
         self.save_settings();
         self.conversation_state
             .update(cx, |state, cx| state.remeasure(cx));
@@ -3352,6 +3360,7 @@ impl YesSessions {
 
     fn render_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let language = self.settings.language;
+        let content_max_width = self.settings.content_width.max_width_px();
         if self.loading_detail {
             return div()
                 .flex_1()
@@ -3452,6 +3461,7 @@ impl YesSessions {
                 show_thinking: self.settings.show_thinking_content,
                 chat_bubbles: self.settings.chat_layout == ChatLayout::Bubble,
                 collapse_tool_blocks: self.settings.collapse_bash_blocks,
+                content_max_width,
             },
             self.expanded_messages.clone(),
             mermaid_views,
@@ -3480,13 +3490,11 @@ impl YesSessions {
             .v_flex()
             .min_h_0()
             .when(!self.companion_mode, |view| {
-                view.child(
-                    div()
-                        .flex_none()
+                view.child({
+                    let header_content = div()
+                        .debug_selector(|| "session-detail-header-content".into())
+                        .w_full()
                         .min_w_0()
-                        .p_4()
-                        .border_b_1()
-                        .border_color(cx.theme().border)
                         .v_flex()
                         .child(
                             div()
@@ -3707,8 +3715,40 @@ impl YesSessions {
                                         },
                                     ),
                             ),
-                        ),
-                )
+                        );
+                    if let Some(max_width) = content_max_width {
+                        div()
+                            .flex_none()
+                            .min_w_0()
+                            .w_full()
+                            .p_4()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .v_flex()
+                            .child(
+                                div().w_full().flex().justify_center().child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(max_width))
+                                        .min_w_0()
+                                        .v_flex()
+                                        .child(header_content),
+                                ),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_none()
+                            .min_w_0()
+                            .w_full()
+                            .p_4()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .v_flex()
+                            .child(header_content)
+                            .into_any_element()
+                    }
+                })
             })
             .child(
                 div()
@@ -3849,6 +3889,7 @@ impl YesSessions {
         cx: &mut Context<Self>,
     ) -> Button {
         Button::new(id)
+            .debug_selector(move || id.into())
             .outline()
             .compact()
             .selected(selected)
@@ -4177,6 +4218,117 @@ impl YesSessions {
                                                     },
                                                     cx,
                                                 )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .border_b_1()
+                                        .border_color(cx.theme().border.opacity(0.6))
+                                        .pb_6()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .pr_4()
+                                                .v_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .child(tr(
+                                                            language,
+                                                            "settings.contentWidth",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(tr(
+                                                            language,
+                                                            "settings.contentWidthDescription",
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .flex()
+                                                .gap_2()
+                                                .child(
+                                                    self.option_button(
+                                                        "content-width-compact",
+                                                        tr(
+                                                            language,
+                                                            "settings.contentWidthCompact",
+                                                        ),
+                                                        self.settings.content_width
+                                                            == ContentWidth::Compact,
+                                                        |this, _, cx| {
+                                                            this.set_content_width(
+                                                                ContentWidth::Compact,
+                                                                cx,
+                                                            )
+                                                        },
+                                                        cx,
+                                                    )
+                                                    .tooltip("760px"),
+                                                )
+                                                .child(
+                                                    self.option_button(
+                                                        "content-width-standard",
+                                                        tr(
+                                                            language,
+                                                            "settings.contentWidthStandard",
+                                                        ),
+                                                        self.settings.content_width
+                                                            == ContentWidth::Standard,
+                                                        |this, _, cx| {
+                                                            this.set_content_width(
+                                                                ContentWidth::Standard,
+                                                                cx,
+                                                            )
+                                                        },
+                                                        cx,
+                                                    )
+                                                    .tooltip("960px"),
+                                                )
+                                                .child(
+                                                    self.option_button(
+                                                        "content-width-wide",
+                                                        tr(language, "settings.contentWidthWide"),
+                                                        self.settings.content_width
+                                                            == ContentWidth::Wide,
+                                                        |this, _, cx| {
+                                                            this.set_content_width(
+                                                                ContentWidth::Wide,
+                                                                cx,
+                                                            )
+                                                        },
+                                                        cx,
+                                                    )
+                                                    .tooltip("1200px"),
+                                                )
+                                                .child(
+                                                    self.option_button(
+                                                        "content-width-full",
+                                                        tr(language, "settings.contentWidthFull"),
+                                                        self.settings.content_width
+                                                            == ContentWidth::Full,
+                                                        |this, _, cx| {
+                                                            this.set_content_width(
+                                                                ContentWidth::Full,
+                                                                cx,
+                                                            )
+                                                        },
+                                                        cx,
+                                                    )
+                                                    .tooltip("100%"),
+                                                ),
                                         ),
                                 )
                                 .child(
@@ -4985,6 +5137,122 @@ mod tests {
         visual.simulate_keystrokes("cmd-,");
         visual.run_until_parked();
         app.read_with(cx, |app, _| assert!(app.settings_open));
+    }
+
+    #[gpui_kit::test]
+    fn content_width_buttons_update_and_persist_setting(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{px, size};
+        use yes_core::{ContentWidth, SettingsStore as CoreSettingsStore};
+
+        let root = std::env::temp_dir().join(format!(
+            "yes-sessions-content-width-setting-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = CoreSettingsStore::new(root.join("settings.json"));
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(1000.), px(800.)), super::YesSessions::new);
+        let app = window.root(cx).unwrap();
+        app.update(cx, |app, cx| {
+            app.sessions_generation += 1;
+            app.loading_sessions = false;
+            app.settings_store = CoreSettingsStore::new(root.join("settings.json"));
+            app.settings_open = true;
+            app.settings_tab = super::SettingsTab::General;
+            app.settings.content_width = ContentWidth::Full;
+            cx.notify();
+        });
+        let mut visual = gpui_kit::VisualTestContext::from_window(*window, cx);
+        visual.run_until_parked();
+        for (id, width) in [
+            ("content-width-compact", ContentWidth::Compact),
+            ("content-width-standard", ContentWidth::Standard),
+            ("content-width-wide", ContentWidth::Wide),
+            ("content-width-full", ContentWidth::Full),
+        ] {
+            let button = visual.debug_bounds(id).unwrap();
+            visual.simulate_click(button.center(), Default::default());
+            visual.run_until_parked();
+            app.read_with(cx, |app, _| assert_eq!(app.settings.content_width, width));
+            assert_eq!(store.load().content_width, width);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn compact_content_width_caps_and_centers_detail_content(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{px, size};
+        use std::sync::Arc;
+        use yes_core::ContentWidth;
+        use yes_core::SettingsStore as CoreSettingsStore;
+
+        let root = std::env::temp_dir().join(format!(
+            "yes-sessions-content-width-layout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(1600.), px(900.)), super::YesSessions::new);
+        let app = window.root(cx).unwrap();
+        app.update(cx, |app, cx| {
+            app.sessions_generation += 1;
+            app.loading_sessions = false;
+            app.settings_store = CoreSettingsStore::new(root.join("settings.json"));
+            app.settings.sidebar_collapsed = true;
+            app.settings_open = false;
+            app.preview_open = false;
+            app.dashboard_open = false;
+            app.settings.content_width = ContentWidth::Compact;
+            app.selected_app = AppType::Claude;
+            let detail = yes_core::SessionDetail {
+                subtree_usage: None,
+                session: session("content-width-layout", None),
+                messages: vec![
+                    SessionMessage::text(MessageType::User, "", "Check the content width"),
+                    SessionMessage::text(MessageType::Assistant, "", "A centered reply"),
+                ],
+            };
+            let turns = super::conversation_turn_count(&detail.messages, AppType::Claude);
+            app.detail = Some(Arc::new(detail));
+            app.conversation_state
+                .update(cx, |state, cx| state.reset(turns, cx));
+            cx.notify();
+        });
+        let mut visual = gpui_kit::VisualTestContext::from_window(*window, cx);
+        visual.run_until_parked();
+        let viewport = visual.debug_bounds("conversation-viewport").unwrap();
+        let header = visual
+            .debug_bounds("session-detail-header-content")
+            .unwrap();
+        let turn = visual.debug_bounds("conversation-turn-content-0").unwrap();
+        let footer = visual.debug_bounds("conversation-end").unwrap();
+        for bounds in [header, turn, footer] {
+            assert!(bounds.size.width <= px(760.));
+            assert!(bounds.size.width >= px(759.));
+            assert!((f32::from(bounds.center().x - viewport.center().x)).abs() <= 1.);
+        }
+
+        app.update(cx, |app, cx| {
+            app.set_content_width(ContentWidth::Full, cx);
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("conversation-turn-content-0").is_none());
+        let viewport = visual.debug_bounds("conversation-viewport").unwrap();
+        let header = visual
+            .debug_bounds("session-detail-header-content")
+            .unwrap();
+        let turn = visual.debug_bounds("conversation-turn-0").unwrap();
+        assert!(header.size.width > px(760.));
+        assert!(turn.size.width > px(760.));
+        assert!((header.size.width - (viewport.size.width - px(32.))).abs() <= px(1.));
+        assert!((turn.size.width - (viewport.size.width - px(24.))).abs() <= px(1.));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[gpui_kit::test]

@@ -28,6 +28,7 @@ pub struct ConversationOptions {
     pub show_thinking: bool,
     pub chat_bubbles: bool,
     pub collapse_tool_blocks: bool,
+    pub content_max_width: Option<f32>,
 }
 
 #[derive(Clone)]
@@ -3958,10 +3959,39 @@ pub fn conversation_scroller(
         let anchor = layout.anchors[index];
         let anchor_owner = owner.clone();
         let anchor_state = scroll_state.clone();
+        let mut body = div().w_full().min_w_0().v_flex().child(content);
+        if index + 1 == layout.turns.len() {
+            body = body.child(
+                div()
+                    .debug_selector(|| "conversation-end".into())
+                    .w_full()
+                    .py_4()
+                    .text_center()
+                    .text_size(px(12.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(options.language, "sessions.reachedBottom")),
+            );
+        }
+        let body = match options.content_max_width {
+            Some(max_width) => div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .debug_selector(move || format!("conversation-turn-content-{index}"))
+                        .w_full()
+                        .max_w(px(max_width))
+                        .min_w_0()
+                        .child(body),
+                )
+                .into_any_element(),
+            None => body.into_any_element(),
+        };
         div()
             .relative()
             .w_full()
-            .child(content)
+            .child(body)
             .child(
                 canvas(
                     |_, _, _| {},
@@ -3987,18 +4017,6 @@ pub fn conversation_scroller(
                 .absolute()
                 .inset_0(),
             )
-            .when(index + 1 == layout.turns.len(), |view| {
-                view.child(
-                    div()
-                        .debug_selector(|| "conversation-end".into())
-                        .w_full()
-                        .py_4()
-                        .text_center()
-                        .text_size(px(12.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr(options.language, "sessions.reachedBottom")),
-                )
-            })
             .into_any_element()
     })
     .with_row_style(StyleRefinement::default().pb(px(MESSAGE_ACTION_GAP)))
@@ -4628,6 +4646,7 @@ mod tests {
                 show_thinking: false,
                 chat_bubbles: false,
                 collapse_tool_blocks: true,
+                content_max_width: None,
             };
             div().w_full().child(render_user(
                 0,
@@ -4782,6 +4801,7 @@ mod tests {
                 show_thinking: false,
                 chat_bubbles: true,
                 collapse_tool_blocks: true,
+                content_max_width: None,
             };
             let user = super::IndexedMessage::plain(
                 0,
@@ -4983,6 +5003,7 @@ mod tests {
                     show_thinking: false,
                     chat_bubbles: false,
                     collapse_tool_blocks: true,
+                    content_max_width: None,
                 },
                 &Default::default(),
                 &Default::default(),
@@ -5044,6 +5065,7 @@ mod tests {
                         show_thinking: false,
                         chat_bubbles: false,
                         collapse_tool_blocks: true,
+                        content_max_width: None,
                     },
                     "",
                     &Default::default(),
