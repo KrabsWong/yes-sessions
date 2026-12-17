@@ -1565,60 +1565,394 @@ fn avatar(icon: impl Into<Icon>, foreground: Hsla, background: Hsla) -> AnyEleme
         .into_any_element()
 }
 
-fn render_system(item: &IndexedMessage, options: ConversationOptions, cx: &App) -> AnyElement {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemKind {
+    Subagent,
+    Shell,
+    Compaction,
+    Command,
+    CommandOutput,
+    InjectedContext,
+    Generic,
+}
+
+fn message_metadata_str<'a>(message: &'a SessionMessage, key: &str) -> Option<&'a str> {
+    message
+        .metadata
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn system_kind(message: &SessionMessage) -> SystemKind {
+    match (
+        message_metadata_str(message, "source"),
+        message_metadata_str(message, "subtype"),
+    ) {
+        (Some("subagent"), _) => SystemKind::Subagent,
+        (Some("shell"), _) => SystemKind::Shell,
+        (_, Some("compaction")) => SystemKind::Compaction,
+        (_, Some("command")) => SystemKind::Command,
+        (_, Some("command_output")) => SystemKind::CommandOutput,
+        (_, Some("synthetic")) => SystemKind::InjectedContext,
+        _ => SystemKind::Generic,
+    }
+}
+
+fn system_title_key(kind: SystemKind) -> &'static str {
+    match kind {
+        SystemKind::Subagent => "message.systemSubagentResult",
+        SystemKind::Shell => "message.systemBackgroundShell",
+        SystemKind::Compaction => "message.systemCompaction",
+        SystemKind::Command => "message.systemCommand",
+        SystemKind::CommandOutput => "message.systemCommandOutput",
+        SystemKind::InjectedContext => "message.systemInjectedContext",
+        SystemKind::Generic => "message.system",
+    }
+}
+
+fn system_icon(kind: SystemKind) -> IconName {
+    match kind {
+        SystemKind::Subagent => IconName::Bot,
+        SystemKind::Shell => IconName::SquareTerminal,
+        SystemKind::Compaction => IconName::FileText,
+        _ => IconName::Info,
+    }
+}
+
+fn first_non_empty_line(content: &str) -> Option<String> {
+    content
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+fn first_plain_summary_line(content: &str) -> Option<String> {
+    content.lines().find_map(|line| {
+        let cleaned = line
+            .trim()
+            .trim_start_matches(|ch: char| matches!(ch, '#' | '>' | '-' | '*' | ' ' | '\t'))
+            .trim();
+        (!cleaned.is_empty()).then(|| cleaned.to_owned())
+    })
+}
+
+fn system_summary(kind: SystemKind, message: &SessionMessage) -> Option<String> {
+    let content = message.content.as_deref().unwrap_or_default();
+    match kind {
+        SystemKind::Subagent => message_metadata_str(message, "description")
+            .and_then(first_non_empty_line)
+            .or_else(|| first_plain_summary_line(content)),
+        SystemKind::Shell => message_metadata_str(message, "command")
+            .and_then(first_non_empty_line)
+            .or_else(|| first_plain_summary_line(content)),
+        _ => first_plain_summary_line(content),
+    }
+}
+
+fn system_is_collapsible(message: &SessionMessage) -> bool {
+    let subtype = message_metadata_str(message, "subtype");
+    let content = message.content.as_deref().unwrap_or_default();
+    matches!(subtype, Some("synthetic") | Some("compaction"))
+        || content.lines().count() > 2
+        || content.chars().count() > 160
+        || !message.attachments.is_empty()
+}
+
+fn is_search_landing_target(owner: &WeakEntity<YesSessions>, index: usize, cx: &App) -> bool {
+    owner.upgrade().is_some_and(|owner| {
+        owner
+            .read(cx)
+            .search_landing
+            .is_some_and(|(target, started)| {
+                target == index && started.elapsed().as_secs_f32() < 4.
+            })
+    })
+}
+
+fn success_badge_colors(cx: &App) -> (Hsla, Hsla) {
+    let dark = cx.theme().mode.is_dark();
+    (
+        hsla(142. / 360., 0.60, if dark { 0.20 } else { 0.91 }, 1.),
+        hsla(142. / 360., 0.65, if dark { 0.68 } else { 0.34 }, 1.),
+    )
+}
+
+fn running_badge_colors(cx: &App) -> (Hsla, Hsla) {
+    let dark = cx.theme().mode.is_dark();
+    (
+        hsla(43. / 360., 0.92, if dark { 0.20 } else { 0.90 }, 1.),
+        hsla(38. / 360., 0.75, if dark { 0.68 } else { 0.38 }, 1.),
+    )
+}
+
+fn failure_badge_colors(cx: &App) -> (Hsla, Hsla) {
+    let dark = cx.theme().mode.is_dark();
+    (
+        hsla(0., 0.72, if dark { 0.20 } else { 0.93 }, 1.),
+        hsla(0., 0.68, if dark { 0.70 } else { 0.48 }, 1.),
+    )
+}
+
+fn status_badge_label_key(status: &str) -> &'static str {
+    match status {
+        "completed" | "success" | "succeeded" => "sessions.completed",
+        "running" | "pending" | "in_progress" => "sessions.running",
+        _ => "sessions.failed",
+    }
+}
+
+fn status_badge_colors(status: &str, cx: &App) -> (Hsla, Hsla) {
+    match status {
+        "completed" | "success" | "succeeded" => success_badge_colors(cx),
+        "running" | "pending" | "in_progress" => running_badge_colors(cx),
+        _ => failure_badge_colors(cx),
+    }
+}
+
+fn system_badge(label: impl Into<SharedString>, background: Hsla, foreground: Hsla) -> Div {
     div()
-        .group(format!("message-actions-{}", item.index))
-        .w_full()
-        .rounded_lg()
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().button)
-        .overflow_hidden()
-        .child(
+        .flex_none()
+        .rounded_full()
+        .bg(background)
+        .px(px(6.))
+        .py(px(2.))
+        .text_size(px(10.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(foreground)
+        .child(label.into())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_system(
+    turn_index: usize,
+    item: &IndexedMessage,
+    options: ConversationOptions,
+    expanded: &HashSet<usize>,
+    mermaid_views: &HashMap<(usize, usize), Entity<MermaidDiagram>>,
+    owner: &WeakEntity<YesSessions>,
+    cx: &App,
+) -> AnyElement {
+    let kind = system_kind(&item.message);
+    let title = tr(options.language, system_title_key(kind));
+    let summary = system_summary(kind, &item.message);
+    let collapsible = system_is_collapsible(&item.message);
+    let is_expanded =
+        expanded.contains(&item.index) || is_search_landing_target(owner, item.index, cx);
+    let show_body = !collapsible || is_expanded;
+    let message_index = item.index;
+    let group = format!("message-actions-{message_index}");
+
+    let mut badges = Vec::new();
+    match kind {
+        SystemKind::Subagent => {
+            if let Some(state) = message_metadata_str(&item.message, "state") {
+                let (background, foreground) = status_badge_colors(state, cx);
+                badges.push(
+                    system_badge(
+                        tr(options.language, status_badge_label_key(state)),
+                        background,
+                        foreground,
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
+        SystemKind::Shell => {
+            if let Some(signal) = message_metadata_str(&item.message, "signal") {
+                let (background, foreground) = failure_badge_colors(cx);
+                badges.push(
+                    system_badge(format!("signal {signal}"), background, foreground)
+                        .into_any_element(),
+                );
+            } else if let Some(exit_code) = item
+                .message
+                .metadata
+                .get("exit_code")
+                .and_then(serde_json::Value::as_i64)
+            {
+                let (background, foreground) = if exit_code == 0 {
+                    success_badge_colors(cx)
+                } else {
+                    failure_badge_colors(cx)
+                };
+                badges.push(
+                    system_badge(format!("exit {exit_code}"), background, foreground)
+                        .into_any_element(),
+                );
+            } else if let Some(state) = message_metadata_str(&item.message, "state") {
+                let (background, foreground) = status_badge_colors(state, cx);
+                badges.push(
+                    system_badge(
+                        tr(options.language, status_badge_label_key(state)),
+                        background,
+                        foreground,
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
+        _ => {}
+    }
+
+    let mut actions = div().ml_auto().flex_none().flex().items_center().gap_1();
+    if let Some(child_id) = item.message.sub_agent_session_id.clone() {
+        let view_owner = owner.clone();
+        actions = actions.child(
+            Button::new(("system-sub-agent-open", message_index))
+                .debug_selector(move || format!("system-sub-agent-open-{message_index}"))
+                .ghost()
+                .compact()
+                .h(px(24.))
+                .text_size(px(11.))
+                .text_color(cx.theme().foreground)
+                .icon(IconName::ArrowRight)
+                .label(tr(options.language, "sessions.viewSubAgentSession"))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = view_owner.update(cx, |this, cx| this.open_sub_agent(&child_id, cx));
+                }),
+        );
+    }
+    actions = actions.child(
+        hover_actions(group.clone())
+            .flex_none()
+            .child(message_copy_button(item, options)),
+    );
+    if collapsible {
+        actions = actions.child(
             div()
-                .px_3()
-                .py(px(6.))
                 .flex()
                 .items_center()
-                .justify_between()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
+                .gap_1()
+                .text_size(px(12.))
+                .text_color(cx.theme().muted_foreground)
+                .child(tr(
+                    options.language,
+                    if is_expanded {
+                        "message.collapse"
+                    } else {
+                        "message.expand"
+                    },
+                ))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(Icon::new(IconName::Info).size(px(14.)))
-                        .child(tr(options.language, "message.system")),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(cx.theme().muted_foreground.opacity(0.6))
-                        .child(display_time(&item.message.timestamp)),
+                    Icon::new(if is_expanded {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .size(px(14.)),
                 ),
-        )
+        );
+    }
+
+    let toggle_owner = owner.clone();
+    let mut header = div()
+        .id(("system-header", message_index))
+        .debug_selector(move || format!("system-header-{message_index}"))
+        .w_full()
+        .min_w_0()
+        .px_3()
+        .py_2()
+        .v_flex()
+        .gap_1()
+        .when(collapsible, |view| {
+            view.cursor_pointer().on_click(move |_, _, cx| {
+                let _ = toggle_owner.update(cx, |this, cx| {
+                    this.toggle_message(message_index, turn_index, cx)
+                });
+            })
+        })
         .child(
             div()
-                .px_3()
-                .pb_2()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
                 .text_sm()
-                .opacity(0.8)
-                .when(!item.message.attachments.is_empty(), |view| {
-                    view.child(crate::attachments::Attachments {
-                        id: item.index,
-                        items: item.message.attachments.clone(),
-                        language: options.language,
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().foreground)
+                        .child(title),
+                )
+                .children(badges)
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_size(px(12.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(display_time(&item.message.timestamp)),
+                )
+                .child(actions),
+        );
+    if collapsible && !is_expanded {
+        header = header.when_some(summary, |view, summary| {
+            view.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(summary),
+            )
+        });
+    }
+
+    let card = div()
+        .w_full()
+        .min_w_0()
+        .rounded_lg()
+        .border_1()
+        .border_color(tool_card_border(cx))
+        .bg(tool_card_background(cx))
+        .overflow_hidden()
+        .child(header)
+        .when(show_body, |view| {
+            view.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .v_flex()
+                    .gap_2()
+                    .when(collapsible, |view| {
+                        view.border_t_1().border_color(tool_card_border(cx))
                     })
-                })
-                .child(message_content(item, options.language, &HashMap::new(), cx)),
-        )
-        .child(
-            hover_actions(format!("message-actions-{}", item.index))
-                .px_3()
-                .pb_2()
-                .child(message_copy_button(item, options)),
-        )
+                    .px_4()
+                    .py_3()
+                    .text_sm()
+                    .when(!item.message.attachments.is_empty(), |view| {
+                        view.child(crate::attachments::Attachments {
+                            id: item.index,
+                            items: item.message.attachments.clone(),
+                            language: options.language,
+                        })
+                    })
+                    .child(message_content(item, options.language, mermaid_views, cx)),
+            )
+        });
+
+    div()
+        .group(group)
+        .debug_selector(move || format!("system-card-{message_index}"))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_start()
+        .gap_3()
+        .child(avatar(
+            system_icon(kind),
+            cx.theme().muted_foreground,
+            cx.theme().muted,
+        ))
+        .child(div().flex_1().min_w_0().child(card))
         .into_any_element()
 }
 
@@ -2390,77 +2724,8 @@ fn render_subagent(
         } else {
             "running"
         });
-    let (status_label, status_bg, status_fg) = match status {
-        "completed" | "success" | "succeeded" => (
-            tr(options.language, "sessions.completed"),
-            hsla(
-                142. / 360.,
-                0.60,
-                if cx.theme().mode.is_dark() {
-                    0.20
-                } else {
-                    0.91
-                },
-                1.,
-            ),
-            hsla(
-                142. / 360.,
-                0.65,
-                if cx.theme().mode.is_dark() {
-                    0.68
-                } else {
-                    0.34
-                },
-                1.,
-            ),
-        ),
-        "running" | "pending" | "in_progress" => (
-            tr(options.language, "sessions.running"),
-            hsla(
-                43. / 360.,
-                0.92,
-                if cx.theme().mode.is_dark() {
-                    0.20
-                } else {
-                    0.90
-                },
-                1.,
-            ),
-            hsla(
-                38. / 360.,
-                0.75,
-                if cx.theme().mode.is_dark() {
-                    0.68
-                } else {
-                    0.38
-                },
-                1.,
-            ),
-        ),
-        _ => (
-            tr(options.language, "sessions.failed"),
-            hsla(
-                0.,
-                0.72,
-                if cx.theme().mode.is_dark() {
-                    0.20
-                } else {
-                    0.93
-                },
-                1.,
-            ),
-            hsla(
-                0.,
-                0.68,
-                if cx.theme().mode.is_dark() {
-                    0.70
-                } else {
-                    0.48
-                },
-                1.,
-            ),
-        ),
-    };
+    let status_label = tr(options.language, status_badge_label_key(status));
+    let (status_bg, status_fg) = status_badge_colors(status, cx);
 
     Some(
         div()
@@ -3623,7 +3888,20 @@ fn render_turn(
         .v_flex()
         .gap(px(MESSAGE_ACTION_GAP))
         .children(systems.iter().map(|item| {
-            search_landing_feedback(item.index, render_system(item, options, cx), &owner, cx)
+            search_landing_feedback(
+                item.index,
+                render_system(
+                    turn_index,
+                    item,
+                    options,
+                    expanded,
+                    mermaid_views,
+                    &owner,
+                    cx,
+                ),
+                &owner,
+                cx,
+            )
         }))
         .when_some(user, |view, item| {
             view.child(search_landing_feedback(
@@ -5110,5 +5388,149 @@ mod tests {
         let bounds = visual.debug_bounds("large-message").unwrap();
         assert!(bounds.size.height < px(450.));
         drop(view);
+    }
+
+    #[test]
+    fn classifies_system_messages_from_metadata() {
+        use super::{SystemKind, system_kind, system_title_key};
+
+        let mut message = SessionMessage::text(MessageType::System, "", "plain");
+        assert_eq!(system_kind(&message), SystemKind::Generic);
+        assert_eq!(system_title_key(system_kind(&message)), "message.system");
+
+        for (subtype, expected, title) in [
+            (
+                "synthetic",
+                SystemKind::InjectedContext,
+                "message.systemInjectedContext",
+            ),
+            (
+                "compaction",
+                SystemKind::Compaction,
+                "message.systemCompaction",
+            ),
+            ("command", SystemKind::Command, "message.systemCommand"),
+            (
+                "command_output",
+                SystemKind::CommandOutput,
+                "message.systemCommandOutput",
+            ),
+            ("unknown", SystemKind::Generic, "message.system"),
+        ] {
+            message.metadata.insert("subtype".into(), json!(subtype));
+            assert_eq!(system_kind(&message), expected, "{subtype}");
+            assert_eq!(system_title_key(expected), title);
+        }
+
+        message.metadata.insert("source".into(), json!("subagent"));
+        assert_eq!(system_kind(&message), SystemKind::Subagent);
+        assert_eq!(
+            system_title_key(SystemKind::Subagent),
+            "message.systemSubagentResult"
+        );
+        message.metadata.insert("source".into(), json!("shell"));
+        assert_eq!(system_kind(&message), SystemKind::Shell);
+        assert_eq!(
+            system_title_key(SystemKind::Shell),
+            "message.systemBackgroundShell"
+        );
+        message.metadata.remove("source");
+        message.metadata.remove("subtype");
+        message
+            .metadata
+            .insert("subtype".into(), json!("synthetic"));
+        message.metadata.insert("source".into(), json!("goal"));
+        assert_eq!(system_kind(&message), SystemKind::InjectedContext);
+    }
+
+    #[test]
+    fn extracts_system_summaries_from_metadata_and_plain_lines() {
+        use super::{SystemKind, system_summary};
+
+        let mut subagent = SessionMessage::text(MessageType::System, "", "# 调研报告\n\nDetails");
+        assert_eq!(
+            system_summary(SystemKind::Subagent, &subagent).as_deref(),
+            Some("调研报告")
+        );
+        subagent
+            .metadata
+            .insert("description".into(), json!("Inspect rendering"));
+        assert_eq!(
+            system_summary(SystemKind::Subagent, &subagent).as_deref(),
+            Some("Inspect rendering")
+        );
+
+        let mut shell = SessionMessage::text(MessageType::System, "", "> line one\nline two");
+        assert_eq!(
+            system_summary(SystemKind::Shell, &shell).as_deref(),
+            Some("line one")
+        );
+        shell
+            .metadata
+            .insert("command".into(), json!("cargo test --workspace"));
+        assert_eq!(
+            system_summary(SystemKind::Shell, &shell).as_deref(),
+            Some("cargo test --workspace")
+        );
+
+        let compaction =
+            SessionMessage::text(MessageType::System, "", "\n## Summary\n\n- item one");
+        assert_eq!(
+            system_summary(SystemKind::Compaction, &compaction).as_deref(),
+            Some("Summary")
+        );
+
+        let injected =
+            SessionMessage::text(MessageType::System, "", "\n  - first injected line\nsecond");
+        assert_eq!(
+            system_summary(SystemKind::InjectedContext, &injected).as_deref(),
+            Some("first injected line")
+        );
+
+        let empty = SessionMessage::text(MessageType::System, "", "\n\n#\n");
+        assert!(system_summary(SystemKind::Generic, &empty).is_none());
+    }
+
+    #[test]
+    fn collapses_synthetic_compaction_and_long_system_messages() {
+        use super::system_is_collapsible;
+
+        let short = SessionMessage::text(MessageType::System, "", "short");
+        assert!(!system_is_collapsible(&short));
+
+        let mut synthetic = SessionMessage::text(MessageType::System, "", "short");
+        synthetic
+            .metadata
+            .insert("subtype".into(), json!("synthetic"));
+        assert!(system_is_collapsible(&synthetic));
+
+        let mut compaction = SessionMessage::text(MessageType::System, "", "short");
+        compaction
+            .metadata
+            .insert("subtype".into(), json!("compaction"));
+        assert!(system_is_collapsible(&compaction));
+
+        let two_lines = SessionMessage::text(MessageType::System, "", "one\ntwo");
+        assert!(!system_is_collapsible(&two_lines));
+        let three_lines = SessionMessage::text(MessageType::System, "", "one\ntwo\nthree");
+        assert!(system_is_collapsible(&three_lines));
+
+        let boundary = SessionMessage::text(MessageType::System, "", "x".repeat(160));
+        assert!(!system_is_collapsible(&boundary));
+        let too_long = SessionMessage::text(MessageType::System, "", "x".repeat(161));
+        assert!(system_is_collapsible(&too_long));
+
+        let mut with_attachment = SessionMessage::text(MessageType::System, "", "short");
+        with_attachment
+            .attachments
+            .push(yes_core::SessionAttachment {
+                name: "context.png".into(),
+                embedded_fallback: None,
+                mime_type: Some("image/png".into()),
+                source: yes_core::AttachmentSource::RemoteUrl(
+                    "https://example.com/context.png".into(),
+                ),
+            });
+        assert!(system_is_collapsible(&with_attachment));
     }
 }

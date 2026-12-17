@@ -507,18 +507,87 @@ impl OpenCodeProvider {
         model: Option<String>,
     ) -> Vec<SessionMessage> {
         if matches!(kind, "synthetic" | "compaction") {
-            let mut message = SessionMessage::text(
-                MessageType::System,
-                Self::iso_time(timestamp),
-                data.get(if kind == "compaction" {
+            let raw_content = data
+                .get(if kind == "compaction" {
                     "summary"
                 } else {
                     "text"
                 })
                 .and_then(Value::as_str)
-                .unwrap_or_default(),
-            );
+                .unwrap_or_default();
+            let mut metadata = Map::new();
+            let mut sub_agent_session_id = None;
+            if let Some(source_metadata) = data.get("metadata").and_then(Value::as_object) {
+                for key in ["source", "state", "agent", "signal"] {
+                    if let Some(value) = source_metadata
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                    {
+                        metadata.insert(key.into(), json!(value));
+                    }
+                }
+                if let Some(exit) = source_metadata.get("exit").and_then(Value::as_i64) {
+                    metadata.insert("exit_code".into(), json!(exit));
+                }
+                if let Some(child_id) = source_metadata
+                    .get("childID")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    sub_agent_session_id = Some(child_id.to_owned());
+                }
+            }
+            let mut content = raw_content.to_owned();
+            if kind == "synthetic" {
+                if let Some((attributes, body)) =
+                    strip_outer_xml_tag(raw_content, "background-result")
+                {
+                    let attributes = parse_xml_attributes(attributes);
+                    if let Some(description) =
+                        xml_attribute(&attributes, "description").filter(|value| !value.is_empty())
+                    {
+                        metadata.insert("description".into(), json!(description));
+                    }
+                    if !metadata.contains_key("state")
+                        && let Some(state) =
+                            xml_attribute(&attributes, "state").filter(|value| !value.is_empty())
+                    {
+                        metadata.insert("state".into(), json!(state));
+                    }
+                    if sub_agent_session_id.is_none()
+                        && let Some(session_id) = xml_attribute(&attributes, "sessionID")
+                            .filter(|value| !value.is_empty())
+                    {
+                        sub_agent_session_id = Some(session_id.to_owned());
+                    }
+                    if let Some(wrapper_kind) =
+                        xml_attribute(&attributes, "kind").filter(|value| !value.is_empty())
+                    {
+                        metadata.insert("kind".into(), json!(wrapper_kind));
+                    }
+                    content = body;
+                } else if let Some((attributes, body)) = strip_outer_xml_tag(raw_content, "shell") {
+                    let attributes = parse_xml_attributes(attributes);
+                    if let Some(command) =
+                        xml_attribute(&attributes, "command").filter(|value| !value.is_empty())
+                    {
+                        metadata.insert("command".into(), json!(command));
+                    }
+                    if !metadata.contains_key("state")
+                        && let Some(state) =
+                            xml_attribute(&attributes, "state").filter(|value| !value.is_empty())
+                    {
+                        metadata.insert("state".into(), json!(state));
+                    }
+                    content = body;
+                }
+            }
+            let mut message =
+                SessionMessage::text(MessageType::System, Self::iso_time(timestamp), content);
+            message.metadata = metadata;
             message.metadata.insert("subtype".into(), json!(kind));
+            message.sub_agent_session_id = sub_agent_session_id;
             return vec![message];
         }
         if !matches!(kind, "user" | "assistant") {
@@ -588,6 +657,67 @@ impl OpenCodeProvider {
         }
         messages
     }
+}
+
+fn strip_outer_xml_tag<'a>(source: &'a str, tag: &str) -> Option<(&'a str, String)> {
+    let trimmed = source.trim();
+    let rest = trimmed.strip_prefix('<')?.strip_prefix(tag)?;
+    if !rest
+        .chars()
+        .next()
+        .is_some_and(|ch| ch == '>' || ch.is_whitespace())
+    {
+        return None;
+    }
+    let opening_end = rest.find('>')?;
+    let attributes = &rest[..opening_end];
+    let inner = &rest[opening_end + 1..];
+    let closing = format!("</{tag}>");
+    let body = inner.trim_end().strip_suffix(&closing).unwrap_or(inner);
+    Some((
+        attributes,
+        body.trim_matches(|ch| matches!(ch, '\n' | '\r')).to_owned(),
+    ))
+}
+
+fn parse_xml_attributes(source: &str) -> Vec<(&str, String)> {
+    let mut attributes = Vec::new();
+    let mut rest = source.trim();
+    while !rest.is_empty() {
+        let Some(equals) = rest.find('=') else {
+            break;
+        };
+        let key = rest[..equals].trim();
+        let after = rest[equals + 1..].trim_start();
+        let Some(quote) = after.chars().next().filter(|ch| matches!(ch, '"' | '\'')) else {
+            break;
+        };
+        let value_start = &after[quote.len_utf8()..];
+        let Some(end) = value_start.find(quote) else {
+            break;
+        };
+        if !key.is_empty() {
+            attributes.push((key, decode_xml_entities(&value_start[..end])));
+        }
+        rest = &value_start[end + quote.len_utf8()..];
+    }
+    attributes
+}
+
+fn xml_attribute<'a>(attributes: &'a [(&str, String)], key: &str) -> Option<&'a str> {
+    attributes
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, value)| value.as_str())
+}
+
+fn decode_xml_entities(value: &str) -> String {
+    value
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
 
 #[derive(Debug, Default)]
@@ -1247,6 +1377,151 @@ mod tests {
         assert_eq!(summary[0].message_type, MessageType::System);
         assert_eq!(summary[0].content.as_deref(), Some("Earlier work"));
         assert!(OpenCodeProvider::parse_v2_message("future-event", &json!({}), 4, None).is_empty());
+    }
+
+    #[test]
+    fn v2_parses_synthetic_subagent_background_results_and_validates_child_ids() {
+        let parsed = OpenCodeProvider::parse_v2_message(
+            "synthetic",
+            &json!({
+                "text": "\n<background-result description=\"Inspect &amp; report\" state=\"completed\" sessionID=\"wrapper-child\" kind=\"subagent\">\n# Report\n\nDone\n</background-result>\n",
+                "metadata": {
+                    "source": "subagent",
+                    "state": "failed",
+                    "agent": "General",
+                    "childID": "metadata-child"
+                }
+            }),
+            1,
+            None,
+        );
+        assert_eq!(parsed.len(), 1);
+        let message = &parsed[0];
+        assert_eq!(message.message_type, MessageType::System);
+        assert_eq!(message.content.as_deref(), Some("# Report\n\nDone"));
+        assert_eq!(message.metadata["subtype"], "synthetic");
+        assert_eq!(message.metadata["source"], "subagent");
+        assert_eq!(message.metadata["state"], "failed");
+        assert_eq!(message.metadata["agent"], "General");
+        assert_eq!(message.metadata["description"], "Inspect & report");
+        assert_eq!(message.metadata["kind"], "subagent");
+        assert_eq!(
+            message.sub_agent_session_id.as_deref(),
+            Some("metadata-child")
+        );
+
+        let wrapper_fallback = OpenCodeProvider::parse_v2_message(
+            "synthetic",
+            &json!({
+                "text": "<background-result description='Fallback' state='running' sessionID='wrapper-child'>\nBody\n</background-result>"
+            }),
+            1,
+            None,
+        );
+        assert_eq!(wrapper_fallback[0].content.as_deref(), Some("Body"));
+        assert_eq!(wrapper_fallback[0].metadata["state"], "running");
+        assert_eq!(
+            wrapper_fallback[0].sub_agent_session_id.as_deref(),
+            Some("wrapper-child")
+        );
+
+        let path = std::env::temp_dir().join(format!(
+            "yes-opencode-v2-child-validation-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                r#"
+            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER, parent_id TEXT);
+            CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+            INSERT INTO session_v2 VALUES ('parent','/tmp','Parent',1,2,NULL,NULL),
+                ('child','/tmp','Child (@explore subagent)',1,2,NULL,'parent');
+            INSERT INTO session_message VALUES
+                ('valid','parent','synthetic',1,1,'{"text":"<background-result sessionID=\"child\">ok</background-result>","metadata":{"source":"subagent"}}'),
+                ('unknown','parent','synthetic',2,2,'{"text":"<background-result sessionID=\"other\">no</background-result>","metadata":{"source":"subagent","childID":"missing"}}');
+        "#,
+            )
+            .unwrap();
+        drop(connection);
+        let provider = OpenCodeProvider::with_database_path(path.clone());
+        let detail = provider.session_detail("parent").unwrap().unwrap();
+        assert_eq!(
+            detail.messages[0].sub_agent_session_id.as_deref(),
+            Some("child")
+        );
+        assert!(detail.messages[1].sub_agent_session_id.is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn v2_parses_synthetic_shell_background_commands() {
+        let parsed = OpenCodeProvider::parse_v2_message(
+            "synthetic",
+            &json!({
+                "text": "\n<shell command=\"cargo test &amp;&amp; echo ok\" state=\"completed\">\nall tests passed\n</shell>\n",
+                "metadata": {"source": "shell", "exit": 0, "signal": "SIGTERM"}
+            }),
+            2,
+            None,
+        );
+        assert_eq!(parsed.len(), 1);
+        let message = &parsed[0];
+        assert_eq!(message.message_type, MessageType::System);
+        assert_eq!(message.content.as_deref(), Some("all tests passed"));
+        assert_eq!(message.metadata["subtype"], "synthetic");
+        assert_eq!(message.metadata["source"], "shell");
+        assert_eq!(message.metadata["command"], "cargo test && echo ok");
+        assert_eq!(message.metadata["state"], "completed");
+        assert_eq!(message.metadata["exit_code"], 0);
+        assert_eq!(message.metadata["signal"], "SIGTERM");
+
+        let nonzero = OpenCodeProvider::parse_v2_message(
+            "synthetic",
+            &json!({
+                "text": "<shell command=\"false\" state=\"failed\">\nboom\n</shell>",
+                "metadata": {"source": "shell", "exit": 1}
+            }),
+            3,
+            None,
+        );
+        assert_eq!(nonzero[0].content.as_deref(), Some("boom"));
+        assert_eq!(nonzero[0].metadata["exit_code"], 1);
+        assert_eq!(nonzero[0].metadata["state"], "failed");
+    }
+
+    #[test]
+    fn v2_parses_compaction_and_plain_synthetic_messages() {
+        let compaction = OpenCodeProvider::parse_v2_message(
+            "compaction",
+            &json!({"summary": "# Summary\n\nEarlier work", "status": "completed"}),
+            4,
+            None,
+        );
+        assert_eq!(compaction.len(), 1);
+        assert_eq!(compaction[0].message_type, MessageType::System);
+        assert_eq!(
+            compaction[0].content.as_deref(),
+            Some("# Summary\n\nEarlier work")
+        );
+        assert_eq!(compaction[0].metadata["subtype"], "compaction");
+
+        let synthetic = OpenCodeProvider::parse_v2_message(
+            "synthetic",
+            &json!({"text": "Injected context only"}),
+            5,
+            None,
+        );
+        assert_eq!(synthetic.len(), 1);
+        assert_eq!(synthetic[0].message_type, MessageType::System);
+        assert_eq!(
+            synthetic[0].content.as_deref(),
+            Some("Injected context only")
+        );
+        assert_eq!(synthetic[0].metadata["subtype"], "synthetic");
+        assert!(synthetic[0].metadata.get("source").is_none());
+        assert!(synthetic[0].sub_agent_session_id.is_none());
     }
 
     #[test]
