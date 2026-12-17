@@ -533,6 +533,14 @@ pub fn tr(language: Language, key: &str) -> &'static str {
         (Language::Zh, "settings.themeLight") => "浅色",
         (Language::Zh, "settings.themeDark") => "深色",
         (Language::Zh, "settings.themeSystem") => "跟随系统",
+        (Language::Zh, "settings.contentWidth") => "详情宽度",
+        (Language::Zh, "settings.contentWidthDescription") => {
+            "限制宽屏或全屏时右侧会话内容的最大宽度"
+        }
+        (Language::Zh, "settings.contentWidthCompact") => "紧凑",
+        (Language::Zh, "settings.contentWidthStandard") => "标准",
+        (Language::Zh, "settings.contentWidthWide") => "宽松",
+        (Language::Zh, "settings.contentWidthFull") => "铺满",
         (Language::Zh, "settings.chatLayout") => "对话布局",
         (Language::Zh, "settings.layoutLeft") => "左对齐",
         (Language::Zh, "settings.layoutBubble") => "气泡",
@@ -649,6 +657,14 @@ pub fn tr(language: Language, key: &str) -> &'static str {
         (_, "settings.themeLight") => "Light",
         (_, "settings.themeDark") => "Dark",
         (_, "settings.themeSystem") => "System",
+        (_, "settings.contentWidth") => "Content width",
+        (_, "settings.contentWidthDescription") => {
+            "Limit the maximum reading width of the session detail pane"
+        }
+        (_, "settings.contentWidthCompact") => "Compact",
+        (_, "settings.contentWidthStandard") => "Standard",
+        (_, "settings.contentWidthWide") => "Wide",
+        (_, "settings.contentWidthFull") => "Full",
         (_, "settings.chatLayout") => "Chat layout",
         (_, "settings.layoutLeft") => "Left aligned",
         (_, "settings.layoutBubble") => "Bubbles",

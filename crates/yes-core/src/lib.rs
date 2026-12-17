@@ -16,5 +16,6 @@ pub use model::{
 };
 pub use providers::{ProviderRegistry, SessionProvider};
 pub use settings::{
-    AppSettings, ChatLayout, Language, PreferredTerminal, SettingsStore, ThemePreference,
+    AppSettings, ChatLayout, ContentWidth, Language, PreferredTerminal, SettingsStore,
+    ThemePreference,
 };

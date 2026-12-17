@@ -31,6 +31,27 @@ pub enum ChatLayout {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
+pub enum ContentWidth {
+    Compact,
+    Standard,
+    Wide,
+    #[default]
+    Full,
+}
+
+impl ContentWidth {
+    pub fn max_width_px(self) -> Option<f32> {
+        match self {
+            Self::Compact => Some(760.),
+            Self::Standard => Some(960.),
+            Self::Wide => Some(1200.),
+            Self::Full => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum PreferredTerminal {
     #[default]
     Auto,
@@ -52,6 +73,7 @@ pub struct AppSettings {
     pub show_thinking_content: bool,
     pub include_archived_opencode_sessions: bool,
     pub chat_layout: ChatLayout,
+    pub content_width: ContentWidth,
     pub sidebar_collapsed: bool,
     pub preferred_terminal: PreferredTerminal,
 }
@@ -69,6 +91,7 @@ impl Default for AppSettings {
             show_thinking_content: false,
             include_archived_opencode_sessions: false,
             chat_layout: ChatLayout::Left,
+            content_width: ContentWidth::Full,
             sidebar_collapsed: false,
             preferred_terminal: PreferredTerminal::Auto,
         }
@@ -120,6 +143,39 @@ mod tests {
         assert!(settings.collapse_bash_blocks);
         assert!(!settings.include_archived_opencode_sessions);
         assert_eq!(settings.theme, ThemePreference::System);
+        assert_eq!(settings.content_width, ContentWidth::Full);
+    }
+
+    #[test]
+    fn content_width_defaults_to_full() {
+        assert_eq!(ContentWidth::default(), ContentWidth::Full);
+        assert_eq!(AppSettings::default().content_width, ContentWidth::Full);
+    }
+
+    #[test]
+    fn content_width_round_trips_all_variants() {
+        for (width, serialized) in [
+            (ContentWidth::Compact, "\"compact\""),
+            (ContentWidth::Standard, "\"standard\""),
+            (ContentWidth::Wide, "\"wide\""),
+            (ContentWidth::Full, "\"full\""),
+        ] {
+            assert_eq!(serde_json::to_string(&width).unwrap(), serialized);
+            let parsed: ContentWidth = serde_json::from_str(serialized).unwrap();
+            assert_eq!(parsed, width);
+            let settings: AppSettings =
+                serde_json::from_str(&serde_json::json!({ "contentWidth": width }).to_string())
+                    .unwrap();
+            assert_eq!(settings.content_width, width);
+        }
+    }
+
+    #[test]
+    fn content_width_presets_map_to_pixel_caps() {
+        assert_eq!(ContentWidth::Compact.max_width_px(), Some(760.));
+        assert_eq!(ContentWidth::Standard.max_width_px(), Some(960.));
+        assert_eq!(ContentWidth::Wide.max_width_px(), Some(1200.));
+        assert_eq!(ContentWidth::Full.max_width_px(), None);
     }
 
     #[test]
