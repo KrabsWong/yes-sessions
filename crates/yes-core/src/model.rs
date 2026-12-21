@@ -263,6 +263,9 @@ pub struct Session {
     /// Currently populated only by the OpenCode provider.
     #[serde(default)]
     pub archived: bool,
+    /// Whether the session's working directory is a linked Git worktree.
+    #[serde(default)]
+    pub is_worktree: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

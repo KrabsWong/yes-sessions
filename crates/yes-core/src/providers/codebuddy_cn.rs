@@ -474,6 +474,14 @@ impl SessionProvider for CodeBuddyCnProvider {
                     continue;
                 }
                 let title = string(conversation, "name");
+                let directory = folder
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|hash| workspaces.get(hash))
+                    .cloned();
+                let is_worktree = directory
+                    .as_deref()
+                    .is_some_and(crate::workspace::is_git_worktree);
                 sessions.push(Session {
                     id,
                     app_type: self.app_type(),
@@ -488,16 +496,13 @@ impl SessionProvider for CodeBuddyCnProvider {
                     message_count: count,
                     first_message: title.clone(),
                     last_message: title,
-                    directory: folder
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .and_then(|hash| workspaces.get(hash))
-                        .cloned(),
+                    directory,
                     uuid: Some(uuid),
                     kind: SessionKind::Main,
                     parent_session_id: None,
                     agent_type: None,
                     archived: false,
+                    is_worktree,
                 });
             }
         }

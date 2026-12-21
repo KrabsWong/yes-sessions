@@ -1075,6 +1075,10 @@ impl CodexProvider {
             Self::timestamp_ms(index_entry.and_then(|entry| entry.updated_at.as_deref()))
                 .unwrap_or(updated_file);
         let fallback_file_name = path.file_name()?.to_string_lossy().into_owned();
+        let directory = meta.get("cwd").and_then(Value::as_str).map(PathBuf::from);
+        let is_worktree = directory
+            .as_deref()
+            .is_some_and(crate::workspace::is_git_worktree);
         Some(Session {
             id,
             app_type: AppType::Codex,
@@ -1092,7 +1096,7 @@ impl CodexProvider {
                 .or_else(|| agent_type.clone())
                 .unwrap_or_default(),
             last_message: Self::truncate(&last, 200),
-            directory: meta.get("cwd").and_then(Value::as_str).map(PathBuf::from),
+            directory,
             uuid: None,
             kind,
             parent_session_id,
@@ -1102,6 +1106,7 @@ impl CodexProvider {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             archived: false,
+            is_worktree,
         })
     }
 
@@ -1194,6 +1199,9 @@ impl CodexProvider {
                     .to_string_lossy()
                     .into_owned()
             });
+        let is_worktree = cwd
+            .as_deref()
+            .is_some_and(crate::workspace::is_git_worktree);
         let session = Session {
             id,
             app_type: AppType::Codex,
@@ -1226,6 +1234,7 @@ impl CodexProvider {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             archived: false,
+            is_worktree,
         };
         Some((session, messages.unwrap_or_default()))
     }

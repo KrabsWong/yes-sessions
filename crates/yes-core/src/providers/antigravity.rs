@@ -142,6 +142,9 @@ impl AntigravityProvider {
         } else {
             SessionKind::Main
         };
+        let is_worktree = workspace_path
+            .as_deref()
+            .is_some_and(crate::workspace::is_git_worktree);
         Some(Session {
             id: row.id.clone(),
             app_type: AppType::Antigravity,
@@ -158,6 +161,7 @@ impl AntigravityProvider {
             parent_session_id,
             agent_type: non_empty(&row.agent_name),
             archived: false,
+            is_worktree,
         })
     }
 

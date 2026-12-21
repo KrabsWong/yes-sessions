@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use chrono::{TimeZone as _, Utc};
@@ -21,6 +24,7 @@ pub struct OpenCodeProvider {
 #[derive(Debug)]
 struct SessionRow {
     id: String,
+    project_id: Option<String>,
     directory: String,
     title: String,
     created_at: i64,
@@ -71,6 +75,73 @@ impl OpenCodeProvider {
             }
         }
         Ok(tables)
+    }
+
+    fn worktree_directory(directory: &str) -> &str {
+        directory.trim_end_matches('/')
+    }
+
+    fn has_column(connection: &Connection, table: &str, column: &str) -> bool {
+        let Ok(mut statement) = connection.prepare(&format!("PRAGMA table_info({table})")) else {
+            return false;
+        };
+        let Ok(columns) = statement.query_map([], |row| row.get::<_, String>(1)) else {
+            return false;
+        };
+        columns.flatten().any(|name| name == column)
+    }
+
+    fn worktree_index(connection: &Connection) -> HashSet<(String, String)> {
+        let exists = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'worktree')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+        if !exists {
+            return HashSet::new();
+        }
+        let mut index = HashSet::new();
+        // OpenCode also records each project's main checkout in `worktree` (with an
+        // empty strategy). Only exclude the main root via `project.worktree`, and
+        // require the linked-worktree strategy so the synthetic `global` project
+        // cannot be mistaken for a worktree.
+        let has_projects = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+        let query = if has_projects {
+            "SELECT w.project_id, w.directory, COALESCE(w.strategy, ''), COALESCE(p.worktree, '') \
+             FROM worktree w LEFT JOIN project p ON p.id = w.project_id"
+        } else {
+            "SELECT project_id, directory, COALESCE(strategy, ''), '' FROM worktree"
+        };
+        let Ok(mut statement) = connection.prepare(query) else {
+            return index;
+        };
+        let Ok(rows) = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        }) else {
+            return index;
+        };
+        for (project_id, directory, strategy, project_root) in rows.flatten() {
+            let directory = Self::worktree_directory(&directory);
+            let project_root = Self::worktree_directory(&project_root);
+            if strategy != "git" || (!project_root.is_empty() && directory == project_root) {
+                continue;
+            }
+            index.insert((project_id, directory.to_owned()));
+        }
+        index
     }
 
     pub(crate) fn is_v2_session(&self, session_id: &str) -> Result<bool> {
@@ -264,12 +335,17 @@ impl OpenCodeProvider {
         vec![message]
     }
 
-    fn base_session(&self, row: SessionRow) -> Session {
+    fn base_session(&self, row: SessionRow, worktrees: &HashSet<(String, String)>) -> Session {
         let kind = if row.parent_id.is_some() {
             SessionKind::Subagent
         } else {
             SessionKind::Main
         };
+        let directory = PathBuf::from(&row.directory);
+        let normalized_directory = Self::worktree_directory(&row.directory);
+        let is_worktree = row.project_id.as_deref().is_some_and(|project_id| {
+            worktrees.contains(&(project_id.to_owned(), normalized_directory.to_owned()))
+        }) || crate::workspace::is_git_worktree(&directory);
         // OpenCode appends the role to generated child titles; show it as a badge.
         let (title, agent_type) = if kind == SessionKind::Subagent {
             row.title
@@ -290,12 +366,13 @@ impl OpenCodeProvider {
             message_count: row.message_count,
             first_message: title,
             last_message: String::new(),
-            directory: Some(PathBuf::from(row.directory)),
+            directory: Some(directory),
             uuid: None,
             kind,
             parent_session_id: row.parent_id,
             agent_type,
             archived: row.archived,
+            is_worktree,
         }
     }
 }
@@ -311,6 +388,7 @@ impl SessionProvider for OpenCodeProvider {
     fn sessions(&self) -> Result<Vec<Session>> {
         let connection = self.connection()?;
         let tables = Self::tables(&connection)?;
+        let worktrees = Self::worktree_index(&connection);
         let has_v2 = tables.iter().any(|(table, _)| *table == "session_v2");
         let mut sessions = Vec::new();
         for (table, messages) in tables {
@@ -320,10 +398,15 @@ impl SessionProvider for OpenCodeProvider {
             } else {
                 ""
             };
+            let project_id = if Self::has_column(&connection, table, "project_id") {
+                "s.project_id"
+            } else {
+                "NULL"
+            };
             let mut statement = connection.prepare(&format!(
                 "SELECT s.id, s.directory, COALESCE(s.title, ''), s.time_created, s.time_updated, \
                  (SELECT COUNT(*) FROM {messages} m WHERE m.session_id = s.id), s.parent_id, \
-                 (s.time_archived IS NOT NULL) \
+                 (s.time_archived IS NOT NULL), {project_id} \
                  FROM {table} s WHERE (?1 OR s.time_archived IS NULL) {exclude_migrated}"
             ))?;
             let rows = statement.query_map(params![self.include_archived], |row| {
@@ -336,10 +419,11 @@ impl SessionProvider for OpenCodeProvider {
                     message_count: row.get::<_, i64>(5)? as usize,
                     parent_id: row.get(6)?,
                     archived: row.get(7)?,
+                    project_id: row.get(8)?,
                 })
             })?;
             for row in rows {
-                sessions.push(self.base_session(row?));
+                sessions.push(self.base_session(row?, &worktrees));
             }
         }
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
@@ -348,15 +432,22 @@ impl SessionProvider for OpenCodeProvider {
 
     fn session_detail(&self, session_id: &str) -> Result<Option<SessionDetail>> {
         let connection = self.connection()?;
+        let worktrees = Self::worktree_index(&connection);
         for (table, _) in Self::tables(&connection)? {
+            let project_id = if Self::has_column(&connection, table, "project_id") {
+                "project_id"
+            } else {
+                "NULL"
+            };
             let row = connection.query_row(
                 &format!("SELECT id, directory, COALESCE(title, ''), time_created, time_updated, parent_id, \
-                 (time_archived IS NOT NULL) FROM {table} WHERE id = ?1"),
+                 (time_archived IS NOT NULL), {project_id} FROM {table} WHERE id = ?1"),
                 params![session_id],
                 |row| Ok(SessionRow {
                     id: row.get(0)?, directory: row.get(1)?, title: row.get(2)?,
                     created_at: row.get(3)?, updated_at: row.get(4)?,
                     message_count: 0, parent_id: row.get(5)?, archived: row.get(6)?,
+                    project_id: row.get(7)?,
                 }),
             ).optional()?;
             let Some(row) = row else { continue };
@@ -379,7 +470,7 @@ impl SessionProvider for OpenCodeProvider {
                     message.sub_agent_session_id = None;
                 }
             }
-            let mut session = self.base_session(row);
+            let mut session = self.base_session(row, &worktrees);
             session.message_count = messages.len();
             session.last_message = messages
                 .last()
@@ -1325,6 +1416,122 @@ mod tests {
         );
         drop(connection);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn marks_sessions_in_deleted_worktree_directories() {
+        let root =
+            std::env::temp_dir().join(format!("yes-opencode-worktree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("opencode.db");
+        let worktree = root.join("deleted-worktree");
+        let repository = root.join("main-repository");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                r#"
+            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER, parent_id TEXT);
+            CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+            CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT);
+            CREATE TABLE worktree (project_id TEXT, directory TEXT, strategy TEXT);
+            "#,
+            )
+            .unwrap();
+        for (id, root) in [
+            ("project-1", &repository),
+            ("project-2", &root.join("other-repository")),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO project VALUES (?1, ?2)",
+                    params![id, root.display().to_string()],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO worktree VALUES (?1, ?2, '')",
+                    params![id, root.display().to_string()],
+                )
+                .unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO worktree VALUES (?1, ?2, 'git')",
+                params!["project-1", format!("{}/", worktree.display())],
+            )
+            .unwrap();
+        for (id, project_id, directory, title, updated) in [
+            (
+                "worktree-session",
+                "project-1",
+                &worktree,
+                "Worktree task",
+                3,
+            ),
+            ("main-session", "project-1", &repository, "Main task", 2),
+            ("other-project", "project-2", &worktree, "Other task", 1),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO session_v2 VALUES (?1, ?2, ?3, ?4, ?5, ?5, NULL, NULL)",
+                    params![
+                        id,
+                        project_id,
+                        directory.display().to_string(),
+                        title,
+                        updated
+                    ],
+                )
+                .unwrap();
+        }
+        connection
+            .execute_batch(
+                r#"
+            INSERT INTO session_message VALUES
+                ('m1', 'worktree-session', 'user', 1, 1, '{"text":"Worktree prompt"}'),
+                ('m2', 'main-session', 'user', 1, 1, '{"text":"Main prompt"}'),
+                ('m3', 'other-project', 'user', 1, 1, '{"text":"Other prompt"}');
+            "#,
+            )
+            .unwrap();
+        drop(connection);
+
+        assert!(!worktree.exists());
+        let provider = OpenCodeProvider::with_database_path(path);
+        let sessions = provider.sessions().unwrap();
+        let session = |id: &str| {
+            sessions
+                .iter()
+                .find(|session| session.id == id)
+                .unwrap()
+                .clone()
+        };
+        assert!(session("worktree-session").is_worktree);
+        assert!(!session("main-session").is_worktree);
+        assert!(!session("other-project").is_worktree);
+        let detail = provider
+            .session_detail("worktree-session")
+            .unwrap()
+            .unwrap();
+        assert!(detail.session.is_worktree);
+        assert_eq!(
+            detail.session.directory.as_deref(),
+            Some(worktree.as_path())
+        );
+        assert_eq!(
+            detail.messages[0].content.as_deref(),
+            Some("Worktree prompt")
+        );
+        assert!(
+            !provider
+                .session_detail("main-session")
+                .unwrap()
+                .unwrap()
+                .session
+                .is_worktree
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

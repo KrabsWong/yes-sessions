@@ -109,6 +109,10 @@ impl SessionProvider for WorkBuddyProvider {
                 continue;
             };
             let path = super::search_path(&projects, path)?;
+            let directory = (!cwd.is_empty()).then(|| PathBuf::from(cwd));
+            let is_worktree = directory
+                .as_deref()
+                .is_some_and(crate::workspace::is_git_worktree);
             let parent = Session {
                 id: id.clone(),
                 app_type: AppType::WorkBuddy,
@@ -120,12 +124,13 @@ impl SessionProvider for WorkBuddyProvider {
                 message_count: 0,
                 first_message: title.clone(),
                 last_message: title,
-                directory: (!cwd.is_empty()).then(|| PathBuf::from(cwd)),
+                directory,
                 uuid: Some(id.clone()),
                 kind: SessionKind::Main,
                 parent_session_id: None,
                 agent_type: None,
                 archived: false,
+                is_worktree,
             };
             // Derive the subagent folder from the checked file, never from a database path.
             let children = path.with_extension("").join("subagents");

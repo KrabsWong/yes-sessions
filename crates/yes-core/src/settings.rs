@@ -71,6 +71,8 @@ pub struct AppSettings {
     pub collapse_bash_blocks: bool,
     pub enable_title_marquee: bool,
     pub show_thinking_content: bool,
+    pub show_export_action: bool,
+    pub show_resume_action: bool,
     pub include_archived_opencode_sessions: bool,
     pub chat_layout: ChatLayout,
     pub content_width: ContentWidth,
@@ -89,6 +91,8 @@ impl Default for AppSettings {
             collapse_bash_blocks: true,
             enable_title_marquee: true,
             show_thinking_content: false,
+            show_export_action: false,
+            show_resume_action: false,
             include_archived_opencode_sessions: false,
             chat_layout: ChatLayout::Left,
             content_width: ContentWidth::Full,
@@ -142,8 +146,31 @@ mod tests {
         assert_eq!(settings.language, Language::Zh);
         assert!(settings.collapse_bash_blocks);
         assert!(!settings.include_archived_opencode_sessions);
+        assert!(!settings.show_export_action);
+        assert!(!settings.show_resume_action);
         assert_eq!(settings.theme, ThemePreference::System);
         assert_eq!(settings.content_width, ContentWidth::Full);
+    }
+
+    #[test]
+    fn session_actions_default_off_and_round_trip() {
+        let defaults = AppSettings::default();
+        assert!(!defaults.show_export_action);
+        assert!(!defaults.show_resume_action);
+
+        let export: AppSettings = serde_json::from_str(r#"{"showExportAction":true}"#).unwrap();
+        assert!(export.show_export_action);
+        assert!(!export.show_resume_action);
+        let serialized = serde_json::to_value(&export).unwrap();
+        assert_eq!(serialized.get("showExportAction"), Some(&true.into()));
+        assert_eq!(serialized.get("showResumeAction"), Some(&false.into()));
+
+        let resume: AppSettings = serde_json::from_str(r#"{"showResumeAction":true}"#).unwrap();
+        assert!(!resume.show_export_action);
+        assert!(resume.show_resume_action);
+        let serialized = serde_json::to_value(&resume).unwrap();
+        assert_eq!(serialized.get("showResumeAction"), Some(&true.into()));
+        assert_eq!(serialized.get("showExportAction"), Some(&false.into()));
     }
 
     #[test]

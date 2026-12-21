@@ -16,6 +16,7 @@ const MAX_GIT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_RESULTS: usize = 500;
 const MAX_TEXT_LINES: usize = 100_000;
 const MAX_LINE_BYTES: usize = 32 * 1024;
+const MAX_GITFILE_BYTES: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChangeScope {
@@ -120,6 +121,50 @@ fn resolve(root: &Path, relative: &Path) -> Result<PathBuf> {
         bail!("Path points outside the working directory")
     }
     Ok(path)
+}
+
+/// Detects a linked Git worktree from `.git` metadata without spawning Git.
+///
+/// A linked worktree has a `.git` file pointing at the main repository's
+/// `.git/worktrees/<name>` directory, which contains a `commondir` file.
+/// Submodules also use a `.git` file, but their gitdir has no `commondir`.
+pub fn is_git_worktree(root: &Path) -> bool {
+    let dot_git = root.join(".git");
+    let Ok(metadata) = fs::symlink_metadata(&dot_git) else {
+        return false;
+    };
+    if !metadata.file_type().is_file() {
+        return false;
+    }
+    let Ok(file) = fs::File::open(&dot_git) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_GITFILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_GITFILE_BYTES
+    {
+        return false;
+    }
+    let Ok(contents) = String::from_utf8(bytes) else {
+        return false;
+    };
+    let Some(git_dir) = contents
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:").map(str::trim))
+        .filter(|path| !path.is_empty())
+    else {
+        return false;
+    };
+    let git_dir = Path::new(git_dir);
+    let git_dir = if git_dir.is_absolute() {
+        git_dir.to_path_buf()
+    } else {
+        root.join(git_dir)
+    };
+    git_dir.join("commondir").is_file()
 }
 
 pub fn entries(root: &Path, relative: &Path) -> Result<Vec<Entry>> {
@@ -1334,5 +1379,57 @@ mod tests {
         ]);
         fs::write(worktree.0.join("both.txt"), "worktree\n").unwrap();
         assert_eq!(changes(&worktree.0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn identifies_linked_git_worktrees_from_git_metadata() {
+        let plain = Fixture::new();
+        assert!(!is_git_worktree(&plain.0));
+
+        let repository = Fixture::new();
+        repository.git(&["init", "-q"]);
+        repository.git(&["config", "user.name", "Preview Test"]);
+        repository.git(&["config", "user.email", "preview@example.test"]);
+        fs::write(repository.0.join("file.txt"), "content\n").unwrap();
+        repository.git(&["add", "."]);
+        repository.git(&["commit", "-qm", "fixture"]);
+        assert!(!is_git_worktree(&repository.0));
+
+        let linked = Fixture::new();
+        repository.git(&[
+            "worktree",
+            "add",
+            "--detach",
+            linked.0.to_str().unwrap(),
+            "HEAD",
+        ]);
+        assert!(is_git_worktree(&linked.0));
+
+        let relative = Fixture::new();
+        let git_dir = relative.0.join("main/.git/worktrees/feature");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::write(git_dir.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            relative.0.join(".git"),
+            "gitdir: main/.git/worktrees/feature\n",
+        )
+        .unwrap();
+        assert!(is_git_worktree(&relative.0));
+
+        let submodule = Fixture::new();
+        let module_git_dir = submodule.0.join(".git-modules/module");
+        fs::create_dir_all(&module_git_dir).unwrap();
+        fs::write(submodule.0.join(".git"), "gitdir: .git-modules/module\n").unwrap();
+        assert!(!is_git_worktree(&submodule.0));
+
+        let malformed = Fixture::new();
+        fs::write(malformed.0.join(".git"), "not a gitdir\n").unwrap();
+        assert!(!is_git_worktree(&malformed.0));
+        fs::write(
+            malformed.0.join(".git"),
+            format!("gitdir: {}", "x".repeat(MAX_GITFILE_BYTES as usize)),
+        )
+        .unwrap();
+        assert!(!is_git_worktree(&malformed.0));
     }
 }
