@@ -2,7 +2,7 @@
 
 [文档首页](README.md) · 中文 · [English](../en/INSTALL_SCRIPT.md)
 
-大多数用户可直接使用 [Homebrew 或 DMG](../../README.md#安装)。`scripts/install.sh` 是可选的交互式安装方式，适用于 Apple Silicon macOS，并要求安装包通过系统安全评估。
+大多数用户可直接使用 [Homebrew 或 DMG](../../README.zh.md#安装)。`scripts/install.sh` 是可选的交互式安装方式，适用于 Apple Silicon macOS，并要求安装包通过系统安全评估。
 
 ## 下载并运行
 

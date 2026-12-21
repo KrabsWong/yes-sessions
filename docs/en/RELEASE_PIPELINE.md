@@ -1,6 +1,6 @@
 # Release process
 
-[Home](../../README.en.md) · [简体中文](../zh/RELEASE_PIPELINE.md) · [Homebrew installation](HOMEBREW_CASK_GUIDE.md)
+[Home](../../README.md) · [简体中文](../zh/RELEASE_PIPELINE.md) · [Homebrew installation](HOMEBREW_CASK_GUIDE.md)
 
 This guide is for maintainers and covers the path from merging a pull request to distributing a macOS installer. Users can follow the [Homebrew installation guide](HOMEBREW_CASK_GUIDE.md) or download the [latest release](https://github.com/KrabsWong/yes-sessions/releases/latest).
 

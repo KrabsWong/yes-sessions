@@ -1,6 +1,6 @@
 # Install with Homebrew
 
-[Home](../../README.en.md) · [简体中文](../zh/HOMEBREW_CASK_GUIDE.md) · [Release process](RELEASE_PIPELINE.md)
+[Home](../../README.md) · [简体中文](../zh/HOMEBREW_CASK_GUIDE.md) · [Release process](RELEASE_PIPELINE.md)
 
 Yes Sessions is distributed through the project's [Homebrew Tap](https://github.com/KrabsWong/homebrew-yes-sessions). It requires **macOS 13 Ventura or later and Apple Silicon**. Install Homebrew before using the commands below, or download the [DMG installer](https://github.com/KrabsWong/yes-sessions/releases/latest) directly.
 

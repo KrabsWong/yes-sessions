@@ -22,7 +22,7 @@ cargo run -p yes-sessions
 | `crates/yes-app/` | GPUI interface, conversation reader, file previews, and Mermaid host |
 | `packaging/` | macOS metadata and Homebrew templates |
 | `scripts/` | Build, packaging, and installation scripts |
-| `docs/`, `docs/en/` | Chinese and English documentation |
+| `docs/en/`, `docs/zh/` | English and Chinese documentation |
 
 The app uses Rust and GPUI Kit. Only Mermaid uses the system WKWebView; do not introduce general web pages or a separate browser runtime. Keep provider access in `yes-core` and listing large histories lightweight. UI strings live in `crates/yes-app/src/i18n.rs` and require both languages. Preserve macOS 13.0 compatibility and consider license and binary size when adding dependencies.
 
