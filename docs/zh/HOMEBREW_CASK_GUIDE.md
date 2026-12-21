@@ -1,6 +1,6 @@
 # 使用 Homebrew 安装
 
-[返回首页](../../README.md) · [English](../en/HOMEBREW_CASK_GUIDE.md) · [发布流程](RELEASE_PIPELINE.md)
+[返回首页](../../README.zh.md) · [English](../en/HOMEBREW_CASK_GUIDE.md) · [发布流程](RELEASE_PIPELINE.md)
 
 Yes Sessions 通过项目维护的 [Homebrew Tap](https://github.com/KrabsWong/homebrew-yes-sessions) 分发。系统要求为 **macOS 13 Ventura 及以上、Apple Silicon 芯片**。使用以下命令前，需要已安装 Homebrew；也可以直接下载 [DMG 安装包](https://github.com/KrabsWong/yes-sessions/releases/latest)。
 

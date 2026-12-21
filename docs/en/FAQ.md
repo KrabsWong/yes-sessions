@@ -4,7 +4,7 @@
 
 ## Why are no sessions listed?
 
-Select the correct tool and confirm it has saved sessions under the current macOS user. Check the [source locations](DATA_AND_PRIVACY.md). CodeBuddy CLI and CodeBuddy CN are separate sources; empty CodeBuddy CN sessions are omitted.
+Select the correct tool and confirm it has saved sessions under the current macOS user. Check the [source locations](DATA_AND_PRIVACY.md). CodeBuddy CLI and CodeBuddy CN are separate sources; empty CodeBuddy CN sessions are omitted. For OpenCode, archived sessions are hidden by default unless **Include archived sessions** is enabled in **Settings → Experience**.
 
 Storage format changes in the original tool may require an update. When reporting a problem, include the tool version, Yes Sessions version, and a sanitized description of the data structure.
 
@@ -12,13 +12,17 @@ Storage format changes in the original tool may require an update. When reportin
 
 Only information saved by the source tool can be displayed. Some sessions lack reasoning, token usage, or attachment bodies; missing statistics do not imply no actual usage. The usage dashboard only totals recognized data, so missing fields can make totals incomplete. Moved, deleted, or remote-only attachments may not be available for preview.
 
+## Where are the Export HTML and Resume buttons?
+
+Both buttons in the session detail header are off by default. Open **Settings → Experience** (`⌘,`) and enable **Show export action** or **Show resume action** to show them. **Resume** is only shown on main sessions for CLI tools that support terminal resuming (`CodeBuddy CLI`, `Claude Code`, `OpenCode`, `Codex CLI`, and `Antigravity`).
+
 ## Why does cross-session search return no or incomplete results?
 
 Confirm the selected tool and review the keyword, time range, and working-directory filters. Message-role filters search only messages of that role; set the message type to All to search session information. Unreadable sessions are reported, and results are capped at 1,000. Narrow the time or directory scope and try again.
 
 ## Why does resuming fail?
 
-Check that the corresponding CLI runs in your terminal and is signed in. Verify that the project directory still exists and your preferred terminal is available. OpenCode 2 sessions require `opencode2`. CodeBuddy CN supports history viewing only; continue in the IDE.
+Check that the corresponding CLI runs in your terminal and is signed in. Verify that the project directory still exists and your preferred terminal is available. OpenCode v2 sessions require `opencode2`, and Antigravity sessions require `agy`. CodeBuddy CN and WorkBuddy support history viewing only.
 
 When using Terminal.app, macOS may ask for automation permission. If previously denied, check the system Privacy & Security settings.
 

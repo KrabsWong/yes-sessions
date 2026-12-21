@@ -1,6 +1,6 @@
 # 发布流程
 
-[返回首页](../../README.md) · [English](../en/RELEASE_PIPELINE.md) · [Homebrew 安装指南](HOMEBREW_CASK_GUIDE.md)
+[返回首页](../../README.zh.md) · [English](../en/RELEASE_PIPELINE.md) · [Homebrew 安装指南](HOMEBREW_CASK_GUIDE.md)
 
 本文面向维护者，说明从合并 PR 到发布 macOS 安装包的流程。普通使用者请参阅 [Homebrew 安装指南](HOMEBREW_CASK_GUIDE.md) 或下载 [最新版本](https://github.com/KrabsWong/yes-sessions/releases/latest)。
 

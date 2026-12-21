@@ -2,7 +2,7 @@
 
 [Documentation](README.md) · [中文](../zh/INSTALL_SCRIPT.md) · English
 
-Most users can install with [Homebrew or a DMG](../../README.en.md#installation). `scripts/install.sh` is an optional interactive method for Apple Silicon macOS and requires a package that passes system security assessment.
+Most users can install with [Homebrew or a DMG](../../README.md#installation). `scripts/install.sh` is an optional interactive method for Apple Silicon macOS and requires a package that passes system security assessment.
 
 ## Download and run
 

@@ -8,14 +8,15 @@ Yes Sessions reads local data under the current macOS user’s home directory. N
 
 | Source | Default location |
 | --- | --- |
-| CodeBuddy CLI | `~/.codebuddy/projects/<project>/*.jsonl` |
+| CodeBuddy CLI | `~/.codebuddy/projects/<project>/*.jsonl` and `~/.codebuddy/sessions/*.json` |
 | CodeBuddy CN | `~/Library/Application Support/CodeBuddyExtension/Data/<account>/CodeBuddyIDE/<user>/history/<workspace>/<session>/` |
 | WorkBuddy | `~/.workbuddy/workbuddy.db` and `~/.workbuddy/projects/<project>/*.jsonl` |
 | Claude Code | `~/.claude/projects/<project>/*.jsonl` |
 | OpenCode | `~/.local/share/opencode/opencode.db` |
 | Codex CLI | `~/.codex/sessions/**/*.jsonl` and `~/.codex/session_index.jsonl` |
+| Antigravity | `~/.gemini/antigravity-cli/conversation_summaries.db` and `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/transcript_full.jsonl` (or `transcript.jsonl`) |
 
-Session lists use lightweight reads. Cross-session search reads session metadata and message bodies within the selected tool’s scope, and may read tool content. Usage statistics scan local session records and save a rebuildable index cache. Supported OpenCode v1/v2 data is parsed with migrated sessions deduplicated.
+Session lists use lightweight reads (and CodeBuddy CLI additionally accelerates warm listings with a summary cache and two-phase loading). Cross-session search reads session metadata and message bodies within the selected tool’s scope, and may read tool content. Usage statistics scan local session records and save a rebuildable index cache. Supported OpenCode v1/v2 data (including `session_part` rows) is parsed with migrated sessions deduplicated.
 
 ### CodeBuddy CN coverage
 
@@ -27,20 +28,27 @@ IDE-supplied environment information and rules are collapsed by default; the ori
 
 The SQLite index is opened read-only. The list includes local sessions that are not marked deleted and have local JSONL transcripts, plus their subagent records. Details and search reuse the CodeBuddy format parser for messages, reasoning, tool calls and results, attachments, and recorded usage. Cloud sessions and terminal resume are not supported. The index has no message counts, so the sidebar shows session and subagent counts only.
 
+### Antigravity coverage
+
+`conversation_summaries.db` is opened read-only to list sessions and subagents. Opening a session reads its local transcript (`transcript_full.jsonl`, falling back to `transcript.jsonl`), media attachments, reasoning, tool calls/results, and token usage. When a `run_command` tool call invokes `opencode run ...`, Yes Sessions queries `~/.local/share/opencode/opencode.db` read-only (if present) to link the matching OpenCode session for side-view inspection.
+
 ## What the app stores
 
 The app’s configuration directory is `~/Library/Application Support/yes-sessions/`, including:
 
-- `settings.json`: language, theme, reading layout, terminal preferences, and other settings.
+- `settings.json`: language, theme, content width, chat layout, terminal preferences, and experience toggles.
 - `window-state.json`: window position, dimensions, and related state.
 
-The token-usage cache is stored separately in `~/Library/Caches/yes-sessions/token-usage-v1.json` and can be rebuilt from local session records.
+Rebuildable caches are stored separately in `~/Library/Caches/yes-sessions/`:
+
+- `token-usage-v1.json`: cached token-usage index used by the Token usage dashboard.
+- `codebuddy-summary-cache.json`: cached CodeBuddy CLI session summaries keyed by file size and modification time.
 
 Opening an embedded attachment may create a file in the system temporary directory for an external app to open. Save as writes to the location you choose.
 
 ## Local access and external actions
 
-Session browsing, searching, and project previews run locally. Previews do not modify source sessions or project files. The app has no cloud account service for syncing conversations.
+Session browsing, searching, usage aggregation, and project previews run locally. Previews do not modify source sessions or project files. The app has no cloud account service for syncing conversations.
 
 Opening a remote attachment or link delegates to an external app and may access its network address. Resuming starts the original CLI; subsequent model requests, charges, and workspace changes follow that tool’s configuration and permissions. Installation and updates download releases from GitHub or Homebrew.
 
