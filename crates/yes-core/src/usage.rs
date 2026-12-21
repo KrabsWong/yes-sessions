@@ -127,6 +127,43 @@ impl UsageTotals {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct UsageDailyBreakdown {
+    pub cache_read_tokens: u64,
+    pub uncached_input_tokens: u64,
+    pub unknown_cache_input_tokens: u64,
+    pub output_tokens: u64,
+    pub by_model: BTreeMap<String, u64>,
+}
+
+impl UsageDailyBreakdown {
+    fn add(&mut self, record: &UsageRecord) {
+        let Some(usage) = &record.usage else {
+            return;
+        };
+        if let Some(input) = usage.input_tokens {
+            if let Some(cached) = usage.cache_read_tokens.filter(|&cached| cached <= input) {
+                self.cache_read_tokens = self.cache_read_tokens.saturating_add(cached);
+                self.uncached_input_tokens =
+                    self.uncached_input_tokens.saturating_add(input - cached);
+            } else {
+                self.unknown_cache_input_tokens =
+                    self.unknown_cache_input_tokens.saturating_add(input);
+            }
+        }
+        if let Some(output) = usage.output_tokens {
+            self.output_tokens = self.output_tokens.saturating_add(output);
+        }
+        if let Some(total) = usage.total_tokens {
+            let entry = self
+                .by_model
+                .entry(record.model.clone().unwrap_or_default())
+                .or_default();
+            *entry = entry.saturating_add(total);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct UsageGroup {
     pub key: String,
@@ -140,6 +177,7 @@ pub struct UsageGroup {
 pub struct UsageReport {
     pub totals: UsageTotals,
     pub daily: Vec<(NaiveDate, UsageTotals)>,
+    pub daily_breakdown: BTreeMap<NaiveDate, UsageDailyBreakdown>,
     pub groups: Vec<UsageGroup>,
     /// Records matching the non-date filters whose timestamps cannot be parsed.
     pub unknown_date_records: usize,
@@ -186,6 +224,7 @@ impl UsageDataset {
     pub fn aggregate(&self, filter: &UsageFilter, dimension: UsageDimension) -> UsageReport {
         let mut all = Accumulator::default();
         let mut daily: BTreeMap<NaiveDate, Accumulator> = BTreeMap::new();
+        let mut daily_breakdown: BTreeMap<NaiveDate, UsageDailyBreakdown> = BTreeMap::new();
         let mut groups: HashMap<String, (UsageGroup, Accumulator)> = HashMap::new();
         let mut unknown_date_records = 0;
         for record in &self.records {
@@ -215,6 +254,7 @@ impl UsageDataset {
             all.add(record);
             if let Some(date) = record.date {
                 daily.entry(date).or_default().add(record);
+                daily_breakdown.entry(date).or_default().add(record);
             }
             let key = match dimension {
                 UsageDimension::Tool => record.app_type.as_str().to_owned(),
@@ -273,6 +313,7 @@ impl UsageDataset {
                 .into_iter()
                 .map(|(date, accumulator)| (date, accumulator.totals))
                 .collect(),
+            daily_breakdown,
             groups,
             unknown_date_records,
         }
@@ -781,6 +822,99 @@ mod tests {
         assert_eq!(report.totals.sessions, 2);
         assert!(report.totals.incomplete());
         assert_eq!(report.groups.len(), 2);
+    }
+
+    #[test]
+    fn daily_breakdown_splits_models_across_days_and_excludes_undated_or_filtered() {
+        let first = record("one", Some("2026-09-10"), 100, Some(60));
+        let mut unknown_model = record("two", Some("2026-09-10"), 40, Some(0));
+        unknown_model.model = None;
+        let mut other_project = record("three", Some("2026-09-10"), 500, Some(100));
+        other_project.project = Some("/work/b".into());
+        let next_day = record("four", Some("2026-09-11"), 20, Some(10));
+        let undated = record("undated", None, 999, Some(0));
+        let mut no_usage = record("no-usage", Some("2026-09-11"), 1, Some(0));
+        no_usage.usage = None;
+        let dataset = UsageDataset {
+            records: vec![
+                first,
+                unknown_model,
+                other_project,
+                next_day,
+                undated,
+                no_usage,
+            ],
+            ..Default::default()
+        };
+        let report = dataset.aggregate(
+            &UsageFilter {
+                project: Some("/work/a".into()),
+                ..Default::default()
+            },
+            UsageDimension::Model,
+        );
+        assert_eq!(report.daily_breakdown.len(), 2);
+        let day1 = &report.daily_breakdown[&NaiveDate::from_ymd_opt(2026, 9, 10).unwrap()];
+        assert_eq!(day1.cache_read_tokens, 60);
+        assert_eq!(day1.uncached_input_tokens, 80);
+        assert_eq!(day1.unknown_cache_input_tokens, 0);
+        assert_eq!(day1.output_tokens, 20);
+        assert_eq!(day1.by_model.len(), 2);
+        assert_eq!(day1.by_model.get("model-a"), Some(&110));
+        assert_eq!(day1.by_model.get(""), Some(&50));
+        let day2 = &report.daily_breakdown[&NaiveDate::from_ymd_opt(2026, 9, 11).unwrap()];
+        assert_eq!(day2.cache_read_tokens, 10);
+        assert_eq!(day2.uncached_input_tokens, 10);
+        assert_eq!(day2.unknown_cache_input_tokens, 0);
+        assert_eq!(day2.output_tokens, 10);
+        assert_eq!(day2.by_model.len(), 1);
+        assert_eq!(day2.by_model.get("model-a"), Some(&30));
+        assert!(
+            report
+                .daily_breakdown
+                .get(&NaiveDate::from_ymd_opt(2026, 9, 12).unwrap())
+                .is_none()
+        );
+        let unfiltered = dataset.aggregate(&UsageFilter::default(), UsageDimension::Model);
+        assert_eq!(unfiltered.daily_breakdown.len(), 2);
+        assert_eq!(
+            unfiltered.daily_breakdown[&NaiveDate::from_ymd_opt(2026, 9, 10).unwrap()]
+                .by_model
+                .get("model-a"),
+            Some(&620)
+        );
+    }
+
+    #[test]
+    fn daily_breakdown_cache_splits_and_output_totals() {
+        let valid = record("valid", Some("2026-09-10"), 100, Some(60));
+        let missing_cached = record("missing", Some("2026-09-10"), 200, None);
+        let invalid = record("invalid", Some("2026-09-10"), 300, Some(301));
+        let mut no_usage = record("no-usage", Some("2026-09-10"), 900, Some(900));
+        no_usage.usage = None;
+        let mut no_total = record("no-total", Some("2026-09-10"), 50, Some(20));
+        no_total.usage.as_mut().unwrap().total_tokens = None;
+        let mut no_output = record("no-output", Some("2026-09-10"), 10, Some(0));
+        no_output.usage.as_mut().unwrap().output_tokens = None;
+        let dataset = UsageDataset {
+            records: vec![
+                valid,
+                missing_cached,
+                invalid,
+                no_usage,
+                no_total,
+                no_output,
+            ],
+            ..Default::default()
+        };
+        let report = dataset.aggregate(&UsageFilter::default(), UsageDimension::Model);
+        let day = &report.daily_breakdown[&NaiveDate::from_ymd_opt(2026, 9, 10).unwrap()];
+        assert_eq!(day.cache_read_tokens, 80);
+        assert_eq!(day.uncached_input_tokens, 40 + 30 + 10);
+        assert_eq!(day.unknown_cache_input_tokens, 200 + 300);
+        assert_eq!(day.output_tokens, 40);
+        assert_eq!(day.by_model.get("model-a"), Some(&(110 + 210 + 310 + 20)));
+        assert_eq!(day.by_model.len(), 1);
     }
 
     struct Fixture {
