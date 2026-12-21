@@ -3065,6 +3065,39 @@ impl YesSessions {
             .into_any_element()
     }
 
+    fn worktree_badge(
+        &self,
+        language: Language,
+        selector: &'static str,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tooltip = tr(language, "sessions.worktreeTooltip").to_owned();
+        let size = if compact { 20. } else { 24. };
+        let icon_size = if compact { 12. } else { 14. };
+        div()
+            .id(selector)
+            .debug_selector(move || selector.into())
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(size))
+            .rounded(px(4.))
+            .text_color(if cx.theme().mode.is_dark() {
+                rgb(0x9ac8ff).into()
+            } else {
+                hsla(210. / 360., 0.7, 0.36, 1.)
+            })
+            .child(
+                Icon::empty()
+                    .path("icons/git-branch.svg")
+                    .size(px(icon_size)),
+            )
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .into_any_element()
+    }
+
     fn metadata_button(
         &self,
         id: &'static str,
@@ -3278,45 +3311,52 @@ impl YesSessions {
                             .child(title),
                     ),
             );
-        let metadata_bar = (directory.is_some() || model.is_some() || usage.is_some()).then(|| {
-            div()
-                .flex_none()
-                .w_full()
-                .flex()
-                .items_center()
-                .min_w_0()
-                .gap_2()
-                .px_4()
-                .py_2()
-                .border_b_1()
-                .border_color(cx.theme().border.opacity(0.5))
-                .text_size(px(11.))
-                .text_color(cx.theme().muted_foreground)
-                .when_some(directory, |view, directory| {
-                    view.child(div().min_w_0().truncate().child(directory))
-                })
-                .when_some(model, |view, model| {
-                    view.child(
-                        div()
-                            .flex_none()
-                            .rounded(px(4.))
-                            .bg(cx.theme().muted)
-                            .px(px(5.))
-                            .py(px(1.))
-                            .text_size(px(10.))
-                            .text_color(cx.theme().foreground.opacity(0.78))
-                            .child(model),
-                    )
-                })
-                .when_some(usage, |view, usage| {
-                    view.child(crate::token_usage::render_compact(
-                        ("companion-token-usage", 0usize),
-                        &usage,
-                        language,
-                        cx,
-                    ))
-                })
-        });
+        let is_worktree = detail
+            .as_ref()
+            .is_some_and(|detail| detail.session.is_worktree);
+        let worktree_badge = is_worktree
+            .then(|| self.worktree_badge(language, "companion-worktree-badge", true, cx));
+        let metadata_bar =
+            (directory.is_some() || model.is_some() || usage.is_some() || is_worktree).then(|| {
+                div()
+                    .flex_none()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border.opacity(0.5))
+                    .text_size(px(11.))
+                    .text_color(cx.theme().muted_foreground)
+                    .when_some(worktree_badge, |view, badge| view.child(badge))
+                    .when_some(directory, |view, directory| {
+                        view.child(div().min_w_0().truncate().child(directory))
+                    })
+                    .when_some(model, |view, model| {
+                        view.child(
+                            div()
+                                .flex_none()
+                                .rounded(px(4.))
+                                .bg(cx.theme().muted)
+                                .px(px(5.))
+                                .py(px(1.))
+                                .text_size(px(10.))
+                                .text_color(cx.theme().foreground.opacity(0.78))
+                                .child(model),
+                        )
+                    })
+                    .when_some(usage, |view, usage| {
+                        view.child(crate::token_usage::render_compact(
+                            ("companion-token-usage", 0usize),
+                            &usage,
+                            language,
+                            cx,
+                        ))
+                    })
+            });
         div()
             .id("yes-sessions-root")
             .debug_selector(|| "yes-sessions-root".into())
@@ -3438,6 +3478,9 @@ impl YesSessions {
                 title_selection.read(cx).0.clone(),
                 title,
             ));
+        let worktree_badge = session
+            .is_worktree
+            .then(|| self.worktree_badge(language, "session-worktree-badge", false, cx));
         let layout = self.conversation_cache.get(&detail);
         if self.settings_open || self.session_search.input.is_some() {
             for diagram in self.mermaid_views.values() {
@@ -3560,6 +3603,7 @@ impl YesSessions {
                                     .items_center()
                                     .min_w_0()
                                     .gap_1()
+                                    .when_some(worktree_badge, |view, badge| view.child(badge))
                                     .when(
                                         session.kind == yes_core::model::SessionKind::Subagent,
                                         |view| {
@@ -3640,45 +3684,56 @@ impl YesSessions {
                                         ))
                                     })
                                     .child(div().flex_1())
-                                    .when(export_provider.is_some(), |view| {
-                                        view.child(
-                                            Button::new("export-session")
-                                                .ghost()
-                                                .compact()
-                                                .flex_none()
-                                                .size(px(24.))
-                                                .icon(
-                                                    Icon::new(IconName::ExternalLink).size(px(15.)),
-                                                )
-                                                .tooltip(tr(language, "export.button"))
-                                                .accessibility_label(tr(language, "export.button"))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        if let Some(provider) =
-                                                            export_provider.clone()
-                                                        {
-                                                            this.export_session(
-                                                                export_detail.clone(),
-                                                                export_sessions.clone(),
-                                                                provider,
-                                                                export_options,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }
-                                                    },
-                                                )),
-                                        )
-                                    })
+                                    .when(
+                                        export_provider.is_some()
+                                            && self.settings.show_export_action,
+                                        |view| {
+                                            view.child(
+                                                Button::new("export-session")
+                                                    .debug_selector(|| "export-session".into())
+                                                    .ghost()
+                                                    .compact()
+                                                    .flex_none()
+                                                    .size(px(24.))
+                                                    .icon(
+                                                        Icon::new(IconName::ExternalLink)
+                                                            .size(px(15.)),
+                                                    )
+                                                    .tooltip(tr(language, "export.button"))
+                                                    .accessibility_label(tr(
+                                                        language,
+                                                        "export.button",
+                                                    ))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            if let Some(provider) =
+                                                                export_provider.clone()
+                                                            {
+                                                                this.export_session(
+                                                                    export_detail.clone(),
+                                                                    export_sessions.clone(),
+                                                                    provider,
+                                                                    export_options,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    )),
+                                            )
+                                        },
+                                    )
                                     .when(
                                         session.kind != yes_core::model::SessionKind::Subagent
                                             && !matches!(
                                                 session.app_type,
                                                 AppType::CodeBuddyCn | AppType::WorkBuddy
-                                            ),
+                                            )
+                                            && self.settings.show_resume_action,
                                         |view| {
                                             view.child(
                                                 Button::new("resume-session")
+                                                    .debug_selector(|| "resume-session".into())
                                                     .flex_none()
                                                     .custom(
                                                         ButtonCustomVariant::new(cx)
@@ -4398,6 +4453,26 @@ impl YesSessions {
                                         cx,
                                     ))
                                     .child(self.boolean_setting(
+                                        "export-action",
+                                        IconName::ExternalLink,
+                                        tr(language, "settings.showExportAction"),
+                                        tr(language, "settings.showExportActionDescription"),
+                                        self.settings.show_export_action,
+                                        |settings| &mut settings.show_export_action,
+                                        Self::ignore_setting_change,
+                                        cx,
+                                    ))
+                                    .child(self.boolean_setting(
+                                        "resume-action",
+                                        IconName::Play,
+                                        tr(language, "settings.showResumeAction"),
+                                        tr(language, "settings.showResumeActionDescription"),
+                                        self.settings.show_resume_action,
+                                        |settings| &mut settings.show_resume_action,
+                                        Self::ignore_setting_change,
+                                        cx,
+                                    ))
+                                    .child(self.boolean_setting(
                                         "include-archived-sessions",
                                         IconName::Inbox,
                                         tr(language, "settings.includeArchivedSessions"),
@@ -4497,6 +4572,7 @@ impl YesSessions {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         BaseButton::new(id)
+            .debug_selector(move || id.into())
             .accessibility_label(label)
             .w_full()
             .flex()
@@ -5180,6 +5256,204 @@ mod tests {
             assert_eq!(store.load().content_width, width);
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn session_action_visibility_tracks_setting_and_persists(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{px, size};
+        use std::sync::Arc;
+        use yes_core::SettingsStore as CoreSettingsStore;
+
+        let root = std::env::temp_dir().join(format!(
+            "yes-sessions-session-actions-setting-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = CoreSettingsStore::new(root.join("settings.json"));
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(1200.), px(800.)), super::YesSessions::new);
+        let app = window.root(cx).unwrap();
+        app.update(cx, |app, cx| {
+            app.sessions_generation += 1;
+            app.loading_sessions = false;
+            app.settings_store = CoreSettingsStore::new(root.join("settings.json"));
+            app.settings_open = false;
+            app.preview_open = false;
+            app.dashboard_open = false;
+            app.settings.sidebar_collapsed = true;
+            app.settings.show_export_action = false;
+            app.settings.show_resume_action = false;
+            app.settings_tab = super::SettingsTab::Experience;
+            app.selected_app = AppType::Claude;
+            let detail = yes_core::SessionDetail {
+                subtree_usage: None,
+                session: session("session-actions", None),
+                messages: vec![SessionMessage::text(
+                    MessageType::User,
+                    "2026-09-10T00:00:00Z",
+                    "Check the header actions",
+                )],
+            };
+            app.detail = Some(Arc::new(detail));
+            app.conversation_state
+                .update(cx, |state, cx| state.reset(1, cx));
+            cx.notify();
+        });
+        let mut visual = gpui_kit::VisualTestContext::from_window(*window, cx);
+        visual.run_until_parked();
+        assert!(
+            visual
+                .debug_bounds("session-detail-header-content")
+                .is_some()
+        );
+        assert!(visual.debug_bounds("export-session").is_none());
+        assert!(visual.debug_bounds("resume-session").is_none());
+
+        // Enabling only the export action persists it and shows only Export.
+        app.update(cx, |app, cx| {
+            app.settings_open = true;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        let toggle = visual.debug_bounds("export-action").unwrap();
+        visual.simulate_click(toggle.center(), Default::default());
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert!(app.settings.show_export_action);
+            assert!(!app.settings.show_resume_action);
+        });
+        assert!(store.load().show_export_action);
+        assert!(!store.load().show_resume_action);
+
+        app.update(cx, |app, cx| {
+            app.settings_open = false;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("export-session").is_some());
+        assert!(visual.debug_bounds("resume-session").is_none());
+
+        // Turning export back off hides it and persists false.
+        app.update(cx, |app, cx| {
+            app.settings_open = true;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        let toggle = visual.debug_bounds("export-action").unwrap();
+        visual.simulate_click(toggle.center(), Default::default());
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert!(!app.settings.show_export_action);
+            assert!(!app.settings.show_resume_action);
+        });
+        assert!(!store.load().show_export_action);
+        assert!(!store.load().show_resume_action);
+
+        app.update(cx, |app, cx| {
+            app.settings_open = false;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("export-session").is_none());
+        assert!(visual.debug_bounds("resume-session").is_none());
+
+        // Enabling only the resume action shows only Resume.
+        app.update(cx, |app, cx| {
+            app.settings_open = true;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        let toggle = visual.debug_bounds("resume-action").unwrap();
+        visual.simulate_click(toggle.center(), Default::default());
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert!(!app.settings.show_export_action);
+            assert!(app.settings.show_resume_action);
+        });
+        assert!(!store.load().show_export_action);
+        assert!(store.load().show_resume_action);
+
+        app.update(cx, |app, cx| {
+            app.settings_open = false;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("export-session").is_none());
+        assert!(visual.debug_bounds("resume-session").is_some());
+
+        // Turning resume back off hides it and persists false.
+        app.update(cx, |app, cx| {
+            app.settings_open = true;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        let toggle = visual.debug_bounds("resume-action").unwrap();
+        visual.simulate_click(toggle.center(), Default::default());
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert!(!app.settings.show_export_action);
+            assert!(!app.settings.show_resume_action);
+        });
+        assert!(!store.load().show_export_action);
+        assert!(!store.load().show_resume_action);
+
+        app.update(cx, |app, cx| {
+            app.settings_open = false;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("export-session").is_none());
+        assert!(visual.debug_bounds("resume-session").is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn worktree_badge_only_renders_in_worktree_sessions(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{px, size};
+        use std::sync::Arc;
+
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(1200.), px(800.)), super::YesSessions::new);
+        let app = window.root(cx).unwrap();
+        app.update(cx, |app, cx| {
+            app.sessions_generation += 1;
+            app.loading_sessions = false;
+            app.settings_open = false;
+            app.preview_open = false;
+            app.dashboard_open = false;
+            app.settings.sidebar_collapsed = true;
+            app.selected_app = AppType::Claude;
+            let mut item = session("worktree-detail", None);
+            item.is_worktree = true;
+            app.detail = Some(Arc::new(yes_core::SessionDetail {
+                subtree_usage: None,
+                session: item,
+                messages: vec![SessionMessage::text(
+                    MessageType::User,
+                    "2026-09-10T00:00:00Z",
+                    "Check the worktree badge",
+                )],
+            }));
+            app.conversation_state
+                .update(cx, |state, cx| state.reset(1, cx));
+            cx.notify();
+        });
+        let mut visual = gpui_kit::VisualTestContext::from_window(*window, cx);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("session-metadata-toolbar").is_some());
+        assert!(visual.debug_bounds("session-worktree-badge").is_some());
+
+        app.update(cx, |app, cx| {
+            let mut detail = (**app.detail.as_ref().unwrap()).clone();
+            detail.session.is_worktree = false;
+            app.detail = Some(Arc::new(detail));
+            cx.notify();
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("session-worktree-badge").is_none());
     }
 
     #[gpui_kit::test]
@@ -6139,6 +6413,7 @@ mod tests {
             parent_session_id: parent_session_id.map(str::to_owned),
             agent_type: None,
             archived: false,
+            is_worktree: false,
         }
     }
 

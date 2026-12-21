@@ -473,6 +473,8 @@ pub fn tr(language: Language, key: &str) -> &'static str {
         (Language::Zh, "sessions.noDirectory") => "无工作目录",
         (Language::Zh, "sessions.sessionId") => "会话 ID",
         (Language::Zh, "sessions.updated") => "更新时间",
+        (Language::Zh, "sessions.worktree") => "工作树",
+        (Language::Zh, "sessions.worktreeTooltip") => "正在 worktree 模式下开发",
         (Language::Zh, "sessions.work") => "工作目录",
         (Language::Zh, "sessions.resume") => "恢复会话",
         (Language::Zh, "sessions.subAgent") => "子 Agent",
@@ -556,6 +558,14 @@ pub fn tr(language: Language, key: &str) -> &'static str {
         (Language::Zh, "settings.collapseBashDescription") => "默认收起工具调用的输入和输出",
         (Language::Zh, "settings.titleMarquee") => "标题滚动",
         (Language::Zh, "settings.titleMarqueeDescription") => "悬停时滚动显示过长的会话标题",
+        (Language::Zh, "settings.showExportAction") => "显示导出入口",
+        (Language::Zh, "settings.showExportActionDescription") => {
+            "在会话详情页右上角显示 Export HTML 按钮"
+        }
+        (Language::Zh, "settings.showResumeAction") => "显示恢复入口",
+        (Language::Zh, "settings.showResumeActionDescription") => {
+            "在会话详情页右上角显示 Resume 按钮"
+        }
         (Language::Zh, "settings.chatLayoutDescription") => "在左对齐和对话气泡布局之间切换",
         (Language::Zh, "settings.lightweight") => "轻量模式",
         (Language::Zh, "settings.autoStart") => "登录时启动",
@@ -595,6 +605,8 @@ pub fn tr(language: Language, key: &str) -> &'static str {
         (_, "sessions.noDirectory") => "No working directory",
         (_, "sessions.sessionId") => "Session ID",
         (_, "sessions.updated") => "Updated",
+        (_, "sessions.worktree") => "Worktree",
+        (_, "sessions.worktreeTooltip") => "Developing in a git worktree",
         (_, "sessions.work") => "Work",
         (_, "sessions.resume") => "Resume",
         (_, "sessions.subAgent") => "Sub-agent",
@@ -680,6 +692,14 @@ pub fn tr(language: Language, key: &str) -> &'static str {
         (_, "settings.collapseBashDescription") => "Collapse tool input and output by default",
         (_, "settings.titleMarquee") => "Title marquee",
         (_, "settings.titleMarqueeDescription") => "Scroll long session titles on hover",
+        (_, "settings.showExportAction") => "Show export action",
+        (_, "settings.showExportActionDescription") => {
+            "Show the Export HTML button in the session detail header"
+        }
+        (_, "settings.showResumeAction") => "Show resume action",
+        (_, "settings.showResumeActionDescription") => {
+            "Show the Resume button in the session detail header"
+        }
         (_, "settings.chatLayoutDescription") => "Switch between left-aligned and bubble layouts",
         (_, "settings.lightweight") => "Lightweight mode",
         (_, "settings.autoStart") => "Launch at login",

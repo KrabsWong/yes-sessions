@@ -26,7 +26,7 @@ use crate::{
 
 const SUMMARY_PREFIX_BYTES: u64 = 64 * 1024;
 const FAST_SESSION_LIMIT: usize = 80;
-const SUMMARY_CACHE_VERSION: u32 = 1;
+const SUMMARY_CACHE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct CodeBuddyProvider {
@@ -1117,6 +1117,7 @@ impl CodeBuddyProvider {
                 parent_session_id: file.parent_id.clone(),
                 agent_type: file.agent_type.clone(),
                 archived: false,
+                is_worktree: crate::workspace::is_git_worktree(&file.project_cwd),
             },
             messages,
         })
@@ -1158,6 +1159,7 @@ impl CodeBuddyProvider {
             parent_session_id: file.parent_id.clone(),
             agent_type: file.agent_type.clone(),
             archived: false,
+            is_worktree: crate::workspace::is_git_worktree(&file.project_cwd),
         })
     }
 }

@@ -620,6 +620,9 @@ impl ClaudeProvider {
             return None;
         }
         let (created_at, updated_at) = Self::file_times(path);
+        let is_worktree = directory
+            .as_deref()
+            .is_some_and(crate::workspace::is_git_worktree);
         Some(Session {
             id: child
                 .as_ref()
@@ -643,6 +646,7 @@ impl ClaudeProvider {
             parent_session_id: child.map(|(parent, _)| parent),
             agent_type: None,
             archived: false,
+            is_worktree,
         })
     }
 
@@ -713,6 +717,7 @@ impl ClaudeProvider {
             parent_session_id: None,
             agent_type: None,
             archived: false,
+            is_worktree: false,
         })
     }
 
@@ -959,6 +964,7 @@ impl ClaudeProvider {
                 parent_session_id: None,
                 agent_type: None,
                 archived: false,
+                is_worktree: false,
             },
             messages,
         })

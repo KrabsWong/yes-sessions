@@ -330,6 +330,7 @@ mod tests {
             parent_session_id: None,
             agent_type: None,
             archived: false,
+            is_worktree: false,
         }
     }
 
