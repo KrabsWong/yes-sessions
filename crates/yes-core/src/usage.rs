@@ -332,7 +332,7 @@ fn metadata(path: &Path) -> Option<(u64, SystemTime)> {
     Some((metadata.len(), metadata.modified().ok()?))
 }
 fn fingerprint(session: &Session) -> Option<Fingerprint> {
-    let wal = if session.app_type == AppType::OpenCode {
+    let wal = if matches!(session.app_type, AppType::OpenCode | AppType::Cursor) {
         let mut path = session.file_path.as_os_str().to_owned();
         path.push("-wal");
         metadata(Path::new(&path))
@@ -399,6 +399,8 @@ fn session_title(session: &Session) -> String {
     title.chars().take(120).collect()
 }
 
+const CACHE_VERSION: u32 = 4;
+
 #[derive(Serialize, Deserialize)]
 struct DiskCache {
     version: u32,
@@ -425,7 +427,7 @@ impl UsageCache {
     pub fn load(path: &Path) -> Option<Self> {
         let disk: DiskCache =
             serde_json::from_reader(BufReader::new(fs::File::open(path).ok()?)).ok()?;
-        if disk.version != 1 || disk.timezone != timezone_marker() {
+        if disk.version != CACHE_VERSION || disk.timezone != timezone_marker() {
             return None;
         }
         Some(Self {
@@ -469,7 +471,7 @@ impl UsageCache {
         };
         let result = (|| {
             let disk = DiskCache {
-                version: 1,
+                version: CACHE_VERSION,
                 timezone: self.timezone.clone(),
                 sessions: self.sessions.values().cloned().collect(),
                 failed_sessions: self.failed_sessions,
@@ -1102,7 +1104,7 @@ mod tests {
         value["version"] = 99.into();
         fs::write(&path, value.to_string()).unwrap();
         assert!(UsageCache::load(&path).is_none());
-        value["version"] = 1.into();
+        value["version"] = CACHE_VERSION.into();
         value["timezone"] = "different timezone".into();
         fs::write(&path, value.to_string()).unwrap();
         assert!(UsageCache::load(&path).is_none());

@@ -96,7 +96,7 @@ fn shell_quote(value: &str) -> String {
 
 fn resume_command(app_type: AppType, session_id: &str) -> io::Result<(&'static str, Vec<String>)> {
     Ok(match app_type {
-        AppType::CodeBuddyCn | AppType::WorkBuddy => {
+        AppType::CodeBuddyCn | AppType::WorkBuddy | AppType::Cursor => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(

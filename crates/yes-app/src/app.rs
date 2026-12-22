@@ -81,7 +81,7 @@ fn source_file_signature(path: PathBuf) -> Option<SourceFileSignature> {
 
 fn detail_source_signature(session: &Session) -> Option<DetailSourceSignature> {
     let primary = source_file_signature(session.file_path.clone())?;
-    let sqlite_wal = (session.app_type == AppType::OpenCode).then(|| {
+    let sqlite_wal = matches!(session.app_type, AppType::OpenCode | AppType::Cursor).then(|| {
         let mut path = session.file_path.as_os_str().to_os_string();
         path.push("-wal");
         source_file_signature(PathBuf::from(path))
@@ -3727,7 +3727,9 @@ impl YesSessions {
                                         session.kind != yes_core::model::SessionKind::Subagent
                                             && !matches!(
                                                 session.app_type,
-                                                AppType::CodeBuddyCn | AppType::WorkBuddy
+                                                AppType::CodeBuddyCn
+                                                    | AppType::WorkBuddy
+                                                    | AppType::Cursor
                                             )
                                             && self.settings.show_resume_action,
                                         |view| {

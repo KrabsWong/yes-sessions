@@ -43,7 +43,7 @@ Enable **Show resume action** in **Settings → Experience** to display the **Re
 
 Supported terminals are Ghostty, Kitty, and Terminal.app. Automatic selection tries them in that order, falling back to an available option if needed. If the project directory still exists, the command runs from that directory.
 
-CodeBuddy CN and WorkBuddy sessions cannot be resumed through a CLI.
+CodeBuddy CN, WorkBuddy, and Cursor sessions cannot be resumed through a CLI.
 
 ## Files and Git changes
 

@@ -13,10 +13,11 @@ pub enum AppType {
     OpenCode,
     Codex,
     Antigravity,
+    Cursor,
 }
 
 impl AppType {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::CodeBuddy,
         Self::CodeBuddyCn,
         Self::WorkBuddy,
@@ -24,6 +25,7 @@ impl AppType {
         Self::OpenCode,
         Self::Codex,
         Self::Antigravity,
+        Self::Cursor,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -35,6 +37,7 @@ impl AppType {
             Self::OpenCode => "opencode",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
+            Self::Cursor => "cursor",
         }
     }
 
@@ -47,6 +50,7 @@ impl AppType {
             Self::OpenCode => "OpenCode",
             Self::Codex => "Codex CLI",
             Self::Antigravity => "Antigravity",
+            Self::Cursor => "Cursor",
         }
     }
 }
@@ -69,6 +73,7 @@ impl FromStr for AppType {
             "opencode" => Ok(Self::OpenCode),
             "codex" => Ok(Self::Codex),
             "antigravity" => Ok(Self::Antigravity),
+            "cursor" => Ok(Self::Cursor),
             _ => Err(format!("unknown app type: {value}")),
         }
     }
@@ -355,7 +360,15 @@ mod tests {
             serde_json::to_string(&AppType::Antigravity).unwrap(),
             "\"antigravity\""
         );
-        assert_eq!(AppType::ALL.len(), 7);
+        assert_eq!(AppType::Cursor.display_name(), "Cursor");
+        assert_eq!(AppType::Cursor.as_str(), "cursor");
+        assert_eq!("cursor".parse::<AppType>().unwrap(), AppType::Cursor);
+        assert_eq!(
+            serde_json::to_string(&AppType::Cursor).unwrap(),
+            "\"cursor\""
+        );
+        assert_eq!(AppType::ALL.len(), 8);
         assert!(AppType::ALL.contains(&AppType::Antigravity));
+        assert!(AppType::ALL.contains(&AppType::Cursor));
     }
 }

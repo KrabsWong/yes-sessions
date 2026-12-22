@@ -50,6 +50,7 @@ pub enum ProviderIcon {
     OpenCode,
     Codex,
     Antigravity,
+    Cursor,
 }
 
 impl gpui_kit::component::IconNamed for ProviderIcon {
@@ -60,6 +61,7 @@ impl gpui_kit::component::IconNamed for ProviderIcon {
             Self::OpenCode => "icons/opencode.svg",
             Self::Codex => "icons/openai.svg",
             Self::Antigravity => "icons/antigravity.svg",
+            Self::Cursor => "icons/cursor.svg",
         }
         .into()
     }
@@ -73,6 +75,7 @@ impl From<AppType> for ProviderIcon {
             AppType::OpenCode => Self::OpenCode,
             AppType::Codex => Self::Codex,
             AppType::Antigravity => Self::Antigravity,
+            AppType::Cursor => Self::Cursor,
         }
     }
 }

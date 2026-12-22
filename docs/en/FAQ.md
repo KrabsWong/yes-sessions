@@ -22,7 +22,7 @@ Confirm the selected tool and review the keyword, time range, and working-direct
 
 ## Why does resuming fail?
 
-Check that the corresponding CLI runs in your terminal and is signed in. Verify that the project directory still exists and your preferred terminal is available. OpenCode v2 sessions require `opencode2`, and Antigravity sessions require `agy`. CodeBuddy CN and WorkBuddy support history viewing only.
+Check that the corresponding CLI runs in your terminal and is signed in. Verify that the project directory still exists and your preferred terminal is available. OpenCode v2 sessions require `opencode2`, and Antigravity sessions require `agy`. CodeBuddy CN, WorkBuddy, and Cursor support history viewing only.
 
 When using Terminal.app, macOS may ask for automation permission. If previously denied, check the system Privacy & Security settings.
 
