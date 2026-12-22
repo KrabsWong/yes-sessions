@@ -4,7 +4,7 @@
 
 [English](README.md) · 中文
 
-Yes Sessions 将 CodeBuddy CLI、CodeBuddy CN、WorkBuddy、Claude Code、OpenCode、Codex CLI 和 Antigravity 的本地历史集中到一个原生 macOS 界面。找回之前的提问、查看工具调用与 Token 用量、预览项目文件与 Git 变更，或回到终端继续工作，无需逐个翻找日志文件。
+Yes Sessions 将 CodeBuddy CLI、CodeBuddy CN、WorkBuddy、Claude Code、OpenCode、Codex CLI、Antigravity 和 Cursor 的本地历史集中到一个原生 macOS 界面。找回之前的提问、查看工具调用与 Token 用量、预览项目文件与 Git 变更，或回到终端继续工作，无需逐个翻找日志文件。
 
 | Dark | Light |
 | :--- | :--- |
@@ -39,6 +39,7 @@ Yes Sessions 将 CodeBuddy CLI、CodeBuddy CN、WorkBuddy、Claude Code、OpenCo
 | OpenCode | 支持（兼容 v1 与 v2 数据，可选展示已归档会话） | 支持（`opencode` / `opencode2`） |
 | Codex CLI | 支持 | 支持（`codex`） |
 | Antigravity | 支持（支持关联 OpenCode 旁窗口查看） | 支持（`agy`） |
+| Cursor | 支持（IDE 会话与 Agent 会话记录） | 不支持 |
 
 展示内容取决于原工具实际保存的本地记录。Yes Sessions 不会补全缺失消息，也不提供模型服务；恢复会话需要本机已安装并配置好对应 CLI。
 

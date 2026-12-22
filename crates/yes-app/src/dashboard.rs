@@ -1798,6 +1798,11 @@ impl Render for Dashboard {
                 let dimension = self.dimension;
                 let values: &UsageTotals = &group.totals;
                 let share = values.total_tokens as f64 / totals.total_tokens.max(1) as f64;
+                let percent_label = if values.total_records > 0 && totals.total_tokens > 0 {
+                    format!("{:.1}%", share * 100.)
+                } else {
+                    "···".into()
+                };
                 div()
                     .h_flex()
                     .gap_4()
@@ -1807,73 +1812,86 @@ impl Render for Dashboard {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(180.))
-                            .v_flex()
-                            .gap_1()
+                            .min_w(px(240.))
+                            .h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
                             .child(
-                                Button::new(("dashboard-row", index))
-                                    .debug_selector(move || format!("dashboard-row-{index}").into())
-                                    .ghost()
-                                    .small()
-                                    .w_full()
-                                    .tooltip(label.clone())
+                                div()
+                                    .w(px(140.))
+                                    .flex_none()
+                                    .h_flex()
+                                    .items_center()
+                                    .overflow_hidden()
                                     .child(
                                         div()
-                                            .w_full()
+                                            .id(("dashboard-row", index))
+                                            .debug_selector(move || {
+                                                format!("dashboard-row-{index}").into()
+                                            })
+                                            .min_w_0()
+                                            .max_w(px(140.))
                                             .overflow_hidden()
                                             .text_ellipsis()
+                                            .when(dimension != UsageDimension::Kind, |view| {
+                                                view.cursor_pointer()
+                                                    .hover(|style| style.underline())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        match dimension {
+                                                            UsageDimension::Session => {
+                                                                if let (Some(app), Some(id)) =
+                                                                    (app_type, session_id.clone())
+                                                                {
+                                                                    cx.emit(
+                                                                        DashboardEvent::OpenSession(
+                                                                            app, id,
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            }
+                                                            UsageDimension::Tool => this
+                                                                .set_tool_filter(key.parse().ok()),
+                                                            UsageDimension::Project => {
+                                                                this.filter.project =
+                                                                    Some(key.clone())
+                                                            }
+                                                            UsageDimension::Model => {
+                                                                this.filter.model =
+                                                                    Some(key.clone())
+                                                            }
+                                                            UsageDimension::Kind => {}
+                                                        }
+                                                        this.recompute(cx);
+                                                    }))
+                                            })
                                             .child(label),
-                                    )
-                                    .disabled(dimension == UsageDimension::Kind)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        match dimension {
-                                            UsageDimension::Session => {
-                                                if let (Some(app), Some(id)) =
-                                                    (app_type, session_id.clone())
-                                                {
-                                                    cx.emit(DashboardEvent::OpenSession(app, id));
-                                                }
-                                            }
-                                            UsageDimension::Tool => {
-                                                this.set_tool_filter(key.parse().ok())
-                                            }
-                                            UsageDimension::Project => {
-                                                this.filter.project = Some(key.clone())
-                                            }
-                                            UsageDimension::Model => {
-                                                this.filter.model = Some(key.clone())
-                                            }
-                                            UsageDimension::Kind => {}
-                                        }
-                                        this.recompute(cx);
-                                    })),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .h_flex()
-                                    .gap_2()
-                                    .child(
-                                        div().flex_1().h(px(2.)).bg(cx.theme().muted).child(
-                                            div()
-                                                .h_full()
-                                                .w(relative(share as f32))
-                                                .bg(cx.theme().primary.opacity(0.6)),
-                                        ),
-                                    )
+                                    .flex_1()
+                                    .min_w(px(48.))
+                                    .h(px(8.))
+                                    .overflow_hidden()
+                                    .rounded_full()
+                                    .bg(cx.theme().muted)
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(
-                                                if values.total_records > 0
-                                                    && totals.total_tokens > 0
-                                                {
-                                                    format!("{:.1}%", share * 100.)
-                                                } else {
-                                                    "···".into()
-                                                },
-                                            ),
+                                            .h_full()
+                                            .w(relative(share as f32))
+                                            .rounded_full()
+                                            .bg(cx.theme().primary.opacity(0.6)),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(44.))
+                                    .flex_none()
+                                    .text_right()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(percent_label),
                             ),
                     )
                     .children(

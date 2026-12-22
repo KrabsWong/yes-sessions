@@ -922,19 +922,24 @@ fn tool_summary(
                 .unwrap_or_default();
             format!("\"{pattern}\"{location}")
         }),
-        "bash" | "exec_command" => input_string(input, &["command", "cmd"]).map(|command| {
-            let mut chars = command.chars();
-            let prefix = chars.by_ref().take(50).collect::<String>();
-            if chars.next().is_some() {
-                format!("{prefix}...")
-            } else {
-                prefix
-            }
-        }),
+        "bash" | "exec_command" => {
+            input_string(input, &["command", "cmd"]).map(single_line_tool_summary)
+        }
         "ls" => input_string(input, &["dir", "directory", "path"])
             .map(path_basename)
             .map(str::to_owned),
         _ => None,
+    }
+}
+
+fn single_line_tool_summary(text: &str) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = normalized.chars();
+    let prefix = chars.by_ref().take(50).collect::<String>();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
     }
 }
 
@@ -5325,6 +5330,12 @@ mod tests {
         assert_eq!(
             tool_summary("bash", bash.as_object()),
             Some(format!("{}...", "x".repeat(50)))
+        );
+
+        let multiline = json!({ "command": "python3 -c '\nimport zipfile\nprint(1)\n'" });
+        assert_eq!(
+            tool_summary("bash", multiline.as_object()),
+            Some("python3 -c ' import zipfile print(1) '".into())
         );
 
         let glob = json!({ "glob": "**/*.rs" });

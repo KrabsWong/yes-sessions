@@ -22,7 +22,7 @@
 
 ## 为什么恢复失败？
 
-先在终端确认对应 CLI 可以正常运行并已完成登录。检查项目目录是否还存在，以及设置中的终端是否可用。OpenCode v2 会话需要 `opencode2`，Antigravity 会话需要 `agy`。CodeBuddy CN 与 WorkBuddy 仅支持查看历史。
+先在终端确认对应 CLI 可以正常运行并已完成登录。检查项目目录是否还存在，以及设置中的终端是否可用。OpenCode v2 会话需要 `opencode2`，Antigravity 会话需要 `agy`。CodeBuddy CN、WorkBuddy 与 Cursor 仅支持查看历史。
 
 使用系统终端时，macOS 可能要求允许自动化控制 Terminal；若此前拒绝，可检查系统的隐私与安全设置。
 

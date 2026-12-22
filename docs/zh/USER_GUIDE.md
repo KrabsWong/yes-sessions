@@ -43,7 +43,7 @@
 
 设置支持 Ghostty、Kitty 和系统终端。自动检测依次尝试 Ghostty、Kitty、系统终端；指定的第三方终端不可用时也会回退到可用选项。项目目录仍存在时，会先进入该目录。
 
-CodeBuddy CN 与 WorkBuddy 会话不支持在终端恢复。
+CodeBuddy CN、WorkBuddy 与 Cursor 会话不支持在终端恢复。
 
 ## 文件与 Git 变更
 

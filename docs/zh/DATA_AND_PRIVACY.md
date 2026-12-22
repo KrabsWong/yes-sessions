@@ -15,6 +15,7 @@ Yes Sessions 读取当前 macOS 用户目录中的本地数据，不需要导入
 | OpenCode | `~/.local/share/opencode/opencode.db` |
 | Codex CLI | `~/.codex/sessions/**/*.jsonl` 与 `~/.codex/session_index.jsonl` |
 | Antigravity | `~/.gemini/antigravity-cli/conversation_summaries.db` 与 `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/transcript_full.jsonl`（回退 `transcript.jsonl`） |
+| Cursor | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb`（如有 `profiles/*/globalStorage/state.vscdb` 也会读取）、`~/.cursor/projects/*/agent-transcripts/*/*.jsonl` 与 `~/Library/Application Support/Cursor/logs/**/Cursor Structured Logs*.log` |
 
 列表采用轻量读取（CodeBuddy CLI 还结合摘要缓存和两阶段加载加速首次显示）；打开详情时才加载完整消息。跨会话搜索会读取所选工具范围内的会话信息与消息正文，也可能读取工具内容。用量统计会扫描本地会话记录，并保存可重建的索引缓存。OpenCode 同时解析受支持的 v1/v2 数据（含 `session_part` 表）并对迁移记录去重。
 
@@ -30,7 +31,13 @@ IDE 注入的环境与规则默认折叠，原始消息仍可复制。这只是�
 
 ### Antigravity 的范围
 
-以只读方式打开 `conversation_summaries.db` 列出主会话与子代理。查看详情时按需读取本地 `transcript_full.jsonl`（回退 `transcript.jsonl`），解析媒体附件、思考过程、工具调用与结果及 Token 用量。当 `run_command` 调用包含 `opencode run ...` 时，会在 `~/.local/share/opencode/opencode.db` 存在的情况下只读查询并关联对应 OpenCode 会话，以便在旁窗口中查看。
+以只读方式打开 `conversation_summaries.db` 列出主会话与子代理。查看详情时按需读取本地 `transcript_full.jsonl`（回退 `transcript.jsonl`），解析媒体附件、思考过程、工具调用与结果及 Token 用量。Antigravity 的 `input_tokens` 只记录未命中缓存的输入，Yes Sessions 会加上 `cache_read_tokens`（以及存在时的缓存写入）作为完整输入量，因此缓存命中率按完整提示词规模计算。当 `run_command` 调用包含 `opencode run ...` 时，会在 `~/.local/share/opencode/opencode.db` 存在的情况下只读查询并关联对应 OpenCode 会话，以便在旁窗口中查看。
+
+### Cursor 的范围
+
+以只读方式打开 Cursor 的全局 `state.vscdb`，列出非草稿的 composer 会话，并读取消息气泡、思考过程、工具调用与结果、工作区路径、模型名称及已记录的 Token 数量。对于 Cursor 保存了 `composer.content.*` 快照的代码编辑，工具卡片会展示修改前后的差异。当会话没有已保存的消息气泡、但存在本地 `~/.cursor/projects/*/agent-transcripts/*/*.jsonl` 会话记录时，会回退读取该记录；仅存在会话记录的会话也会从该目录列出。草稿、空会话及无法恢复的消息不会显示。Cursor 会话仅支持浏览，不支持在终端恢复。
+
+用量方面，Yes Sessions 会读取 Cursor 的结构化日志（`~/Library/Application Support/Cursor/logs/**/Cursor Structured Logs*.log`），在日志仍保留时按会话与用户轮次还原每次请求的 `inputTokens`、`outputTokens` 与 `cacheReadTokens`。日志已被清理的旧会话回退到本地数据库：后续用户轮次中保存的 `contextWindowStatusAtCreation.tokensUsed` 上下文快照会作为输入与总 Token；若会话没有任何快照，则用最终的 `contextTokensUsed` 记到最后一条回复。这些回退记录的 Output 与缓存数量保持未知，不做估算。
 
 ## 应用保存什么
 

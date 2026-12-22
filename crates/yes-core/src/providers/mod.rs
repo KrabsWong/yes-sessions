@@ -3,6 +3,7 @@ mod claude;
 mod codebuddy;
 mod codebuddy_cn;
 mod codex;
+mod cursor;
 mod opencode;
 mod workbuddy;
 
@@ -17,6 +18,7 @@ pub use claude::ClaudeProvider;
 pub use codebuddy::CodeBuddyProvider;
 pub use codebuddy_cn::CodeBuddyCnProvider;
 pub use codex::CodexProvider;
+pub use cursor::CursorProvider;
 pub use opencode::OpenCodeProvider;
 pub use workbuddy::WorkBuddyProvider;
 
@@ -162,6 +164,7 @@ impl ProviderRegistry {
         ));
         registry.register(Arc::new(CodexProvider::default()));
         registry.register(Arc::new(AntigravityProvider::default()));
+        registry.register(Arc::new(CursorProvider::default()));
         registry
     }
 

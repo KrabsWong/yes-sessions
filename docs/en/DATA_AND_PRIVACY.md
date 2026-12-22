@@ -15,6 +15,7 @@ Yes Sessions reads local data under the current macOS user’s home directory. N
 | OpenCode | `~/.local/share/opencode/opencode.db` |
 | Codex CLI | `~/.codex/sessions/**/*.jsonl` and `~/.codex/session_index.jsonl` |
 | Antigravity | `~/.gemini/antigravity-cli/conversation_summaries.db` and `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/transcript_full.jsonl` (or `transcript.jsonl`) |
+| Cursor | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` (and `profiles/*/globalStorage/state.vscdb` when present), `~/.cursor/projects/*/agent-transcripts/*/*.jsonl`, and `~/Library/Application Support/Cursor/logs/**/Cursor Structured Logs*.log` |
 
 Session lists use lightweight reads (and CodeBuddy CLI additionally accelerates warm listings with a summary cache and two-phase loading). Cross-session search reads session metadata and message bodies within the selected tool’s scope, and may read tool content. Usage statistics scan local session records and save a rebuildable index cache. Supported OpenCode v1/v2 data (including `session_part` rows) is parsed with migrated sessions deduplicated.
 
@@ -30,7 +31,13 @@ The SQLite index is opened read-only. The list includes local sessions that are 
 
 ### Antigravity coverage
 
-`conversation_summaries.db` is opened read-only to list sessions and subagents. Opening a session reads its local transcript (`transcript_full.jsonl`, falling back to `transcript.jsonl`), media attachments, reasoning, tool calls/results, and token usage. When a `run_command` tool call invokes `opencode run ...`, Yes Sessions queries `~/.local/share/opencode/opencode.db` read-only (if present) to link the matching OpenCode session for side-view inspection.
+`conversation_summaries.db` is opened read-only to list sessions and subagents. Opening a session reads its local transcript (`transcript_full.jsonl`, falling back to `transcript.jsonl`), media attachments, reasoning, tool calls/results, and token usage. Antigravity stores `input_tokens` as uncached input only; Yes Sessions adds `cache_read_tokens` (and cache writes when present) to report total input, so cache hit rate is calculated against the full prompt size. When a `run_command` tool call invokes `opencode run ...`, Yes Sessions queries `~/.local/share/opencode/opencode.db` read-only (if present) to link the matching OpenCode session for side-view inspection.
+
+### Cursor coverage
+
+Cursor’s global `state.vscdb` databases are opened read-only to list non-draft composer sessions and read their message bubbles, reasoning, tool calls/results, workspace paths, model names, and recorded token counts. For workspace edits where Cursor saved `composer.content.*` snapshots, the edit tool card shows the before/after diff. When a session has no stored message bubbles but a local `~/.cursor/projects/*/agent-transcripts/*/*.jsonl` transcript exists, the transcript is read as a fallback; sessions with only a transcript are listed from the same directory. Drafts, empty sessions, and unrecoverable messages are omitted. Cursor sessions are browse-only and cannot be resumed in a terminal.
+
+For token usage, Yes Sessions reads Cursor’s structured logs (`~/Library/Application Support/Cursor/logs/**/Cursor Structured Logs*.log`) to recover exact per-request `inputTokens`, `outputTokens`, and `cacheReadTokens` when those logs are still present, matching each request to its conversation and user turn. Older sessions whose logs have been pruned fall back to the local database: later user turns store a `contextWindowStatusAtCreation.tokensUsed` snapshot, reported as input and total tokens, and a session without any snapshot uses its final `contextTokensUsed` value for the last reply. Output and cache counts remain unknown for those fallback records rather than being estimated.
 
 ## What the app stores
 

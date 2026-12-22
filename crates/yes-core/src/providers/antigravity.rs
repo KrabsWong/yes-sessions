@@ -607,10 +607,24 @@ fn model_name(value: Option<&Value>) -> Option<String> {
 }
 
 fn token_usage(record: &Value) -> Option<TokenUsage> {
-    let input_tokens = record.get("input_tokens").and_then(Value::as_u64);
     let output_tokens = record.get("output_tokens").and_then(Value::as_u64);
     let cache_read_tokens = record.get("cache_read_tokens").and_then(Value::as_u64);
-    if input_tokens.is_none() && output_tokens.is_none() && cache_read_tokens.is_none() {
+    let cache_write_tokens = record.get("cache_write_tokens").and_then(Value::as_u64);
+    // Antigravity reports uncached input separately from cache reads/writes.
+    let input_tokens = record
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .map(|input| {
+            input
+                .saturating_add(cache_read_tokens.unwrap_or(0))
+                .saturating_add(cache_write_tokens.unwrap_or(0))
+        })
+        .or_else(|| cache_read_tokens.filter(|cache| *cache > 0));
+    if input_tokens.is_none()
+        && output_tokens.is_none()
+        && cache_read_tokens.is_none()
+        && cache_write_tokens.is_none()
+    {
         return None;
     }
     let total_tokens = record
@@ -1084,10 +1098,11 @@ mod tests {
         );
         assert_eq!(assistant.model.as_deref(), Some("gemini-3-pro"));
         let usage = assistant.usage.as_ref().unwrap();
-        assert_eq!(usage.input_tokens, Some(100));
+        assert_eq!(usage.input_tokens, Some(150));
         assert_eq!(usage.output_tokens, Some(20));
-        assert_eq!(usage.total_tokens, Some(120));
+        assert_eq!(usage.total_tokens, Some(170));
         assert_eq!(usage.cache_read_tokens, Some(50));
+        assert_eq!(usage.cache_hit_rate(), Some(50.0 / 150.0 * 100.0));
 
         let tool_use = &detail.messages[3];
         assert_eq!(tool_use.message_type, MessageType::ToolUse);
@@ -1137,9 +1152,9 @@ mod tests {
         assert_eq!(tool_only_step.call_id.as_deref(), Some("step-1-tc-0"));
         assert_eq!(tool_only_step.tool_name.as_deref(), Some("write_file"));
         let usage = tool_only_step.usage.as_ref().unwrap();
-        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.input_tokens, Some(11));
         assert_eq!(usage.output_tokens, Some(5));
-        assert_eq!(usage.total_tokens, Some(15));
+        assert_eq!(usage.total_tokens, Some(16));
         assert_eq!(usage.cache_read_tokens, Some(1));
 
         let failed_result = &detail.messages[8];
@@ -1279,9 +1294,9 @@ mod tests {
             Some("Considering the next tool call")
         );
         let usage = first_tool_use.usage.as_ref().unwrap();
-        assert_eq!(usage.input_tokens, Some(40));
+        assert_eq!(usage.input_tokens, Some(44));
         assert_eq!(usage.output_tokens, Some(8));
-        assert_eq!(usage.total_tokens, Some(48));
+        assert_eq!(usage.total_tokens, Some(52));
         assert_eq!(usage.cache_read_tokens, Some(4));
 
         let second_tool_use = &messages[1];
