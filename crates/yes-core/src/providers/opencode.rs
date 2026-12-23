@@ -229,6 +229,14 @@ impl OpenCodeProvider {
             .flatten();
         let model =
             Self::model_name(data.get("modelID").or_else(|| data.get("model"))).or(inherited_model);
+        let response_start = data
+            .get("time")
+            .and_then(|time| time.get("created"))
+            .and_then(Value::as_i64);
+        let response_end = data
+            .get("time")
+            .and_then(|time| time.get("completed").or_else(|| time.get("streamed")))
+            .and_then(Value::as_i64);
         let mut content = Vec::new();
         let mut reasoning = Vec::new();
         let mut tool_parts = Vec::new();
@@ -306,8 +314,44 @@ impl OpenCodeProvider {
                                 .map(str::to_owned);
                         }
                     }
+                    let part_time = tool.get("time").and_then(Value::as_object).or_else(|| {
+                        state
+                            .and_then(|state| state.get("time"))
+                            .and_then(Value::as_object)
+                    });
+                    if let Some(time) = part_time {
+                        let start = time
+                            .get("start")
+                            .or_else(|| time.get("created"))
+                            .and_then(Value::as_i64);
+                        let end = time
+                            .get("end")
+                            .or_else(|| time.get("completed"))
+                            .and_then(Value::as_i64);
+                        if let Some(start) = start {
+                            message
+                                .metadata
+                                .insert(crate::timeline::META_START_MS.into(), json!(start));
+                        }
+                        if let Some(end) = end {
+                            message
+                                .metadata
+                                .insert(crate::timeline::META_END_MS.into(), json!(end));
+                        }
+                    }
                     message.model = model.clone();
                     if index == 0 {
+                        if let Some(start) = response_start {
+                            message.metadata.insert(
+                                crate::timeline::META_RESPONSE_START_MS.into(),
+                                json!(start),
+                            );
+                        }
+                        if let Some(end) = response_end {
+                            message
+                                .metadata
+                                .insert(crate::timeline::META_RESPONSE_END_MS.into(), json!(end));
+                        }
                         message.usage = usage.clone();
                         crate::attachments::normalize(
                             &mut message,
@@ -331,6 +375,18 @@ impl OpenCodeProvider {
         message.reasoning_content = (!reasoning.is_empty()).then(|| reasoning.join("\n\n"));
         message.model = model;
         message.usage = usage;
+        if role == "assistant" {
+            if let Some(start) = response_start {
+                message
+                    .metadata
+                    .insert(crate::timeline::META_START_MS.into(), json!(start));
+            }
+            if let Some(end) = response_end {
+                message
+                    .metadata
+                    .insert(crate::timeline::META_END_MS.into(), json!(end));
+            }
+        }
         crate::attachments::normalize(&mut message, Some(&Value::Array(parts.to_vec())));
         vec![message]
     }
@@ -738,7 +794,7 @@ impl OpenCodeProvider {
             }
         }
         let mut messages = Self::parse_message(
-            &json!({"role":kind, "tokens":data.get("tokens")}),
+            &json!({"role":kind, "tokens":data.get("tokens"), "time":data.get("time")}),
             &parts,
             timestamp,
             model,
@@ -1220,6 +1276,31 @@ mod tests {
         let user =
             OpenCodeProvider::parse_message(&json!({"role":"user","tokens":tokens}), &[], 1, None);
         assert!(user[0].usage.is_none());
+    }
+
+    #[test]
+    fn captures_message_and_tool_timing_metadata() {
+        let messages = OpenCodeProvider::parse_v2_message(
+            "assistant",
+            &json!({
+                "time": {"created": 1_000, "completed": 5_000},
+                "tokens": {"input": 10, "output": 5},
+                "content": [
+                    {"type": "reasoning", "text": "Thinking"},
+                    {"type": "tool", "id": "call-1", "name": "read",
+                     "state": {"status": "completed", "input": {"path": "a"}, "time": {"start": 2_000, "end": 3_500}}}
+                ]
+            }),
+            1_000,
+            None,
+        );
+        assert_eq!(messages.len(), 1);
+        let tool = &messages[0];
+        assert_eq!(tool.metadata["timeline_response_start_ms"], json!(1_000));
+        assert_eq!(tool.metadata["timeline_response_end_ms"], json!(5_000));
+        assert_eq!(tool.metadata["timeline_start_ms"], json!(2_000));
+        assert_eq!(tool.metadata["timeline_end_ms"], json!(3_500));
+        assert_eq!(tool.metadata["subtype"], json!("completed"));
     }
 
     #[test]

@@ -73,6 +73,7 @@ pub struct AppSettings {
     pub show_thinking_content: bool,
     pub show_export_action: bool,
     pub show_resume_action: bool,
+    pub enable_timeline_switcher: bool,
     pub include_archived_opencode_sessions: bool,
     pub chat_layout: ChatLayout,
     pub content_width: ContentWidth,
@@ -93,6 +94,7 @@ impl Default for AppSettings {
             show_thinking_content: false,
             show_export_action: false,
             show_resume_action: false,
+            enable_timeline_switcher: false,
             include_archived_opencode_sessions: false,
             chat_layout: ChatLayout::Left,
             content_width: ContentWidth::Full,
@@ -148,6 +150,7 @@ mod tests {
         assert!(!settings.include_archived_opencode_sessions);
         assert!(!settings.show_export_action);
         assert!(!settings.show_resume_action);
+        assert!(!settings.enable_timeline_switcher);
         assert_eq!(settings.theme, ThemePreference::System);
         assert_eq!(settings.content_width, ContentWidth::Full);
     }
@@ -171,6 +174,21 @@ mod tests {
         let serialized = serde_json::to_value(&resume).unwrap();
         assert_eq!(serialized.get("showResumeAction"), Some(&true.into()));
         assert_eq!(serialized.get("showExportAction"), Some(&false.into()));
+        assert_eq!(
+            serialized.get("enableTimelineSwitcher"),
+            Some(&false.into())
+        );
+
+        let timeline: AppSettings =
+            serde_json::from_str(r#"{"enableTimelineSwitcher":true}"#).unwrap();
+        assert!(timeline.enable_timeline_switcher);
+        assert!(!timeline.show_export_action);
+        assert_eq!(
+            serde_json::to_value(&timeline)
+                .unwrap()
+                .get("enableTimelineSwitcher"),
+            Some(&true.into())
+        );
     }
 
     #[test]

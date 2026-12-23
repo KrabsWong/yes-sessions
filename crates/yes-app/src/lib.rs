@@ -15,6 +15,7 @@ pub mod preview;
 mod preview_selection;
 mod preview_syntax;
 mod session_export;
+mod timeline;
 mod toast;
 mod token_usage;
 pub mod window_state;
