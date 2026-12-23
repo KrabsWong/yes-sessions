@@ -56,6 +56,12 @@ enum SessionViewMode {
     Directory,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionDetailView {
+    Conversation,
+    Timeline,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct SourceFileSignature {
     path: PathBuf,
@@ -442,6 +448,16 @@ pub struct YesSessions {
     sessions: Arc<Vec<Session>>,
     selected_session_id: Option<String>,
     detail: Option<Arc<SessionDetail>>,
+    detail_view: SessionDetailView,
+    timeline: Option<Arc<yes_core::timeline::SessionTimeline>>,
+    timeline_source: Option<std::sync::Weak<SessionDetail>>,
+    timeline_children: Vec<Arc<SessionDetail>>,
+    timeline_children_signature: Option<DetailSourceSignature>,
+    timeline_children_loaded: bool,
+    timeline_loading: bool,
+    timeline_collapsed: HashSet<String>,
+    timeline_selected: Option<crate::timeline::TimelineSelection>,
+    timeline_drawer_generation: u64,
     conversation_cache: ConversationCache,
     conversation_state: Entity<MessageScrollerState>,
     parent_conversations: Vec<ParentConversation>,
@@ -537,6 +553,16 @@ impl YesSessions {
             sessions: Arc::new(Vec::new()),
             selected_session_id: None,
             detail: None,
+            detail_view: SessionDetailView::Conversation,
+            timeline: None,
+            timeline_source: None,
+            timeline_children: Vec::new(),
+            timeline_children_signature: None,
+            timeline_children_loaded: false,
+            timeline_loading: false,
+            timeline_collapsed: HashSet::new(),
+            timeline_selected: None,
+            timeline_drawer_generation: 0,
             conversation_cache: ConversationCache::default(),
             conversation_state: cx.new(|cx| MessageScrollerState::new(0, cx)),
             parent_conversations: Vec::new(),
@@ -655,6 +681,9 @@ impl YesSessions {
                                 let _ = state.scroll_to_item(0, cx);
                             }
                         });
+                        if this.detail_view == SessionDetailView::Timeline {
+                            this.ensure_timeline(cx);
+                        }
                     }
                     Ok(None) => this.error = Some("Session was not found".into()),
                     Err(error) => this.error = Some(error),
@@ -1132,6 +1161,14 @@ impl YesSessions {
         self.refreshing_detail = false;
         self.detail_source_signature = None;
         self.detail = None;
+        self.timeline = None;
+        self.timeline_source = None;
+        self.timeline_children.clear();
+        self.timeline_children_signature = None;
+        self.timeline_children_loaded = false;
+        self.timeline_loading = false;
+        self.timeline_collapsed.clear();
+        self.timeline_selected = None;
         self.conversation_cache = ConversationCache::default();
         self.workspace_preview = None;
         self.preview_subscription = None;
@@ -1234,6 +1271,9 @@ impl YesSessions {
                                 let _ = state.scroll_to_item(0, cx);
                             }
                         });
+                        if this.detail_view == SessionDetailView::Timeline {
+                            this.ensure_timeline(cx);
+                        }
                         this.finish_agent_search_landing(cx);
                     }
                     Ok(None) => this.error = Some("Session was not found".into()),
@@ -1337,12 +1377,235 @@ impl YesSessions {
                         this.conversation_state.update(cx, |state, cx| {
                             update_conversation_scroll(state, previous_count, next_count, cx);
                         });
+                        if this.detail_view == SessionDetailView::Timeline {
+                            this.ensure_timeline(cx);
+                        }
                         cx.notify();
                     }
                 }
             });
         })
         .detach();
+    }
+
+    fn ensure_timeline(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.clone() else {
+            return;
+        };
+        if self.timeline_loading {
+            return;
+        }
+        if self
+            .timeline_source
+            .as_ref()
+            .is_some_and(|source| source.ptr_eq(&Arc::downgrade(&detail)))
+            && self.timeline.is_some()
+        {
+            return;
+        }
+        let signature = self
+            .sessions
+            .iter()
+            .find(|session| {
+                session.id == detail.session.id
+                    || session.uuid.as_deref() == Some(detail.session.id.as_str())
+            })
+            .and_then(|session| subtree_source_signature(session, &self.sessions));
+        if self.timeline_children_loaded && signature == self.timeline_children_signature {
+            let timeline = yes_core::timeline::build_timeline(
+                &detail,
+                self.timeline_children.iter().map(|child| child.as_ref()),
+            );
+            self.timeline = Some(Arc::new(timeline));
+            self.timeline_source = Some(Arc::downgrade(&detail));
+            self.refresh_timeline_selection();
+            cx.notify();
+            return;
+        }
+        let Some(provider) = self.registry.get(self.selected_app) else {
+            let timeline = yes_core::timeline::build_timeline(&detail, std::iter::empty());
+            self.timeline = Some(Arc::new(timeline));
+            self.timeline_source = Some(Arc::downgrade(&detail));
+            self.timeline_children_loaded = true;
+            self.timeline_children_signature = signature;
+            self.refresh_timeline_selection();
+            cx.notify();
+            return;
+        };
+        self.timeline_loading = true;
+        let generation = self.detail_generation;
+        let sessions = self.sessions.clone();
+        let root = detail;
+        let task = cx.background_executor().spawn(async move {
+            let children = crate::session_export::collect_bundle(root.clone(), sessions, provider)
+                .map(|bundle| bundle.details.into_iter().skip(1).collect::<Vec<_>>())
+                .unwrap_or_default();
+            let timeline = yes_core::timeline::build_timeline(
+                &root,
+                children.iter().map(|child| child.as_ref()),
+            );
+            (signature, children, timeline)
+        });
+        cx.spawn(async move |this, cx| {
+            let (signature, children, timeline) = task.await;
+            let Some(this) = this.upgrade() else { return };
+            this.update(cx, |this, cx| {
+                if this.detail_generation != generation {
+                    return;
+                }
+                this.timeline_loading = false;
+                this.timeline_children = children;
+                this.timeline_children_signature = signature;
+                this.timeline_children_loaded = true;
+                let Some(detail) = this.detail.clone() else {
+                    return;
+                };
+                let timeline = if this
+                    .timeline_source
+                    .as_ref()
+                    .is_some_and(|source| source.ptr_eq(&Arc::downgrade(&detail)))
+                {
+                    timeline
+                } else {
+                    yes_core::timeline::build_timeline(
+                        &detail,
+                        this.timeline_children.iter().map(|child| child.as_ref()),
+                    )
+                };
+                this.timeline = Some(Arc::new(timeline));
+                this.timeline_source = Some(Arc::downgrade(&detail));
+                this.refresh_timeline_selection();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_timeline_selection(&mut self) {
+        let Some(mut selection) = self.timeline_selected.take() else {
+            return;
+        };
+        if let Some(timeline) = self.timeline.as_ref()
+            && let Some(step) = crate::timeline::resolve_step(timeline, &selection.path)
+        {
+            selection.step = step.clone();
+            self.timeline_selected = Some(selection);
+        }
+    }
+
+    pub(crate) fn select_timeline_step(
+        &mut self,
+        path: Vec<usize>,
+        provider: AppType,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .timeline_selected
+            .as_ref()
+            .is_some_and(|selection| selection.path == path)
+        {
+            self.timeline_selected = None;
+            cx.notify();
+            return;
+        }
+        let opening = self.timeline_selected.is_none();
+        let Some(step) = self
+            .timeline
+            .as_ref()
+            .and_then(|timeline| crate::timeline::resolve_step(timeline, &path))
+            .cloned()
+        else {
+            return;
+        };
+        if opening {
+            self.timeline_drawer_generation = self.timeline_drawer_generation.wrapping_add(1);
+        }
+        self.timeline_selected = Some(crate::timeline::TimelineSelection {
+            path,
+            step,
+            provider,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn clear_timeline_selection(&mut self, cx: &mut Context<Self>) {
+        self.timeline_selected = None;
+        cx.notify();
+    }
+
+    fn timeline_step_provider(&self, step: &yes_core::timeline::TimelineStep) -> AppType {
+        if let Some(detail) = self.detail.as_ref()
+            && (detail.session.id == step.session_id
+                || detail.session.uuid.as_deref() == Some(step.session_id.as_str()))
+        {
+            return detail.session.app_type;
+        }
+        self.timeline_children
+            .iter()
+            .find(|child| {
+                child.session.id == step.session_id
+                    || child.session.uuid.as_deref() == Some(step.session_id.as_str())
+            })
+            .map(|child| child.session.app_type)
+            .unwrap_or(self.selected_app)
+    }
+
+    pub(crate) fn step_timeline_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(timeline) = self.timeline.clone() else {
+            return;
+        };
+        let paths = crate::timeline::visible_step_paths(&timeline, &self.timeline_collapsed);
+        if paths.is_empty() {
+            return;
+        }
+        let current = self
+            .timeline_selected
+            .as_ref()
+            .and_then(|selection| paths.iter().position(|path| *path == selection.path));
+        if current.is_none() {
+            self.timeline_drawer_generation = self.timeline_drawer_generation.wrapping_add(1);
+        }
+        let next_index = match current {
+            Some(index) => (index as isize + delta).clamp(0, (paths.len() - 1) as isize) as usize,
+            None if delta >= 0 => 0,
+            None => paths.len() - 1,
+        };
+        let Some(path) = paths.get(next_index).cloned() else {
+            return;
+        };
+        let Some(step) = crate::timeline::resolve_step(&timeline, &path).cloned() else {
+            return;
+        };
+        let provider = self.timeline_step_provider(&step);
+        self.timeline_selected = Some(crate::timeline::TimelineSelection {
+            path,
+            step,
+            provider,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_timeline_group(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if !self.timeline_collapsed.remove(session_id) {
+            self.timeline_collapsed.insert(session_id.to_owned());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_timeline_groups_collapsed(
+        &mut self,
+        collapsed: bool,
+        session_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if collapsed {
+            self.timeline_collapsed.extend(session_ids);
+        } else {
+            for session_id in session_ids {
+                self.timeline_collapsed.remove(&session_id);
+            }
+        }
+        cx.notify();
     }
 
     fn start_live_refresh(&mut self, cx: &mut Context<Self>) {
@@ -1395,6 +1658,9 @@ impl YesSessions {
             self.unread_message_count = saved.unread;
             self.navigator_active_message = saved.active_message;
             self.detail_source_signature = saved.source_signature;
+            if self.detail_view == SessionDetailView::Timeline {
+                self.ensure_timeline(cx);
+            }
             // Refresh changed content through the normal anchor-preserving update path.
             self.refresh_selected_detail(cx);
             cx.notify();
@@ -3526,6 +3792,56 @@ impl YesSessions {
         let scroller = scroller.jump_button(false).with_row_style(row_style);
         let show_jump = unread > 0 || self.conversation_state.read(cx).is_scrolled_up();
         let navigator = self.render_user_navigator(&detail.messages, &layout, cx);
+        let timeline_body = (self.detail_view == SessionDetailView::Timeline).then(|| {
+            match self.timeline.as_ref() {
+                Some(timeline) => {
+                    let board = crate::timeline::render_board(
+                        timeline,
+                        detail.session.app_type,
+                        language,
+                        &self.timeline_collapsed,
+                        self.timeline_selected
+                            .as_ref()
+                            .map(|selection| selection.path.as_slice()),
+                        cx.weak_entity(),
+                        content_max_width,
+                        cx,
+                    );
+                    let panel = self.timeline_selected.as_ref().map(|selection| {
+                        crate::timeline::render_detail_panel(
+                            selection,
+                            Some(detail.as_ref()),
+                            &self.timeline_children,
+                            language,
+                            self.timeline_drawer_generation,
+                            cx.weak_entity(),
+                            cx,
+                        )
+                    });
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(board)
+                        .when_some(panel, |view, panel| view.child(panel))
+                        .into_any_element()
+                }
+                None => div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .debug_selector(|| "timeline-loading".into())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(language, "timeline.loading"))
+                    .into_any_element(),
+            }
+        });
         div()
             .flex_1()
             .h_full()
@@ -3683,6 +3999,69 @@ impl YesSessions {
                                             ),
                                         ))
                                     })
+                                    .child(
+                                        div()
+                                            .debug_selector(|| "session-view-toggle".into())
+                                            .ml_2()
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("session-view-conversation")
+                                                    .debug_selector(|| {
+                                                        "session-view-conversation".into()
+                                                    })
+                                                    .ghost()
+                                                    .compact()
+                                                    .h(px(24.))
+                                                    .px_2()
+                                                    .text_size(px(11.))
+                                                    .selected(
+                                                        self.detail_view
+                                                            == SessionDetailView::Conversation,
+                                                    )
+                                                    .label(tr(
+                                                        language,
+                                                        "timeline.viewConversation",
+                                                    ))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if this.detail_view
+                                                            != SessionDetailView::Conversation
+                                                        {
+                                                            this.detail_view =
+                                                                SessionDetailView::Conversation;
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("session-view-timeline")
+                                                    .debug_selector(|| {
+                                                        "session-view-timeline".into()
+                                                    })
+                                                    .ghost()
+                                                    .compact()
+                                                    .h(px(24.))
+                                                    .px_2()
+                                                    .text_size(px(11.))
+                                                    .selected(
+                                                        self.detail_view
+                                                            == SessionDetailView::Timeline,
+                                                    )
+                                                    .label(tr(language, "timeline.viewTimeline"))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if this.detail_view
+                                                            != SessionDetailView::Timeline
+                                                        {
+                                                            this.detail_view =
+                                                                SessionDetailView::Timeline;
+                                                            this.ensure_timeline(cx);
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
                                     .child(div().flex_1())
                                     .when(
                                         export_provider.is_some()
@@ -3807,47 +4186,56 @@ impl YesSessions {
                     }
                 })
             })
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .debug_selector(|| "conversation-viewport".into())
-                    .child(scroller.size_full())
-                    .child(navigator)
-                    .when(show_jump, |view| {
-                        view.child(
-                            div()
-                                .absolute()
-                                .bottom_4()
-                                .left_0()
-                                .right(px(if has_navigator { 44. } else { 0. }))
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    Button::new("conversation-jump-latest")
-                                        .debug_selector(|| "conversation-jump-latest".into())
-                                        .rounded_full()
-                                        .primary()
-                                        .h(px(32.))
-                                        .px_4()
-                                        .py_2()
-                                        .shadow_lg()
-                                        .when(unread == 0, |button| {
-                                            button
-                                                .accessibility_label(tr(
-                                                    language,
-                                                    "sessions.jumpLatest",
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .child(tr(language, "sessions.jumpLatest")),
-                                                )
-                                        })
-                                        .when(unread > 0, |button| {
-                                            button
+            .when_some(timeline_body, |view, body| view.child(body))
+            .when(
+                self.detail_view == SessionDetailView::Conversation,
+                |view| {
+                    view.child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .debug_selector(|| "conversation-viewport".into())
+                            .child(scroller.size_full())
+                            .child(navigator)
+                            .when(show_jump, |view| {
+                                view.child(
+                                    div()
+                                        .absolute()
+                                        .bottom_4()
+                                        .left_0()
+                                        .right(px(if has_navigator { 44. } else { 0. }))
+                                        .flex()
+                                        .justify_center()
+                                        .child(
+                                            Button::new("conversation-jump-latest")
+                                                .debug_selector(|| {
+                                                    "conversation-jump-latest".into()
+                                                })
+                                                .rounded_full()
+                                                .primary()
+                                                .h(px(32.))
+                                                .px_4()
+                                                .py_2()
+                                                .shadow_lg()
+                                                .when(unread == 0, |button| {
+                                                    button
+                                                        .accessibility_label(tr(
+                                                            language,
+                                                            "sessions.jumpLatest",
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .child(tr(
+                                                                    language,
+                                                                    "sessions.jumpLatest",
+                                                                )),
+                                                        )
+                                                })
+                                                .when(unread > 0, |button| {
+                                                    button
                                                 .accessibility_label(
                                                     tr(language, "sessions.newMessages")
                                                         .replace("{count}", &unread.to_string()),
@@ -3923,16 +4311,20 @@ impl YesSessions {
                                                                 ),
                                                         ),
                                                 )
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.unread_message_count = 0;
-                                            this.conversation_state
-                                                .update(cx, |state, cx| state.scroll_to_end(cx));
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                    }),
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.unread_message_count = 0;
+                                                    this.conversation_state
+                                                        .update(cx, |state, cx| {
+                                                            state.scroll_to_end(cx)
+                                                        });
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                            }),
+                    )
+                },
             )
             .into_any_element()
     }
@@ -4954,6 +5346,27 @@ impl Render for YesSessions {
                     cx.notify();
                     cx.stop_propagation();
                     return;
+                }
+                if this.detail_view == SessionDetailView::Timeline
+                    && this.timeline_selected.is_some()
+                    && !this.settings_open
+                    && !this.dashboard_open
+                    && !this.preview_open
+                {
+                    match event.keystroke.key.as_str() {
+                        "up" | "down" => {
+                            let delta = if event.keystroke.key == "up" { -1 } else { 1 };
+                            this.step_timeline_selection(delta, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "escape" => {
+                            this.clear_timeline_selection(cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        _ => {}
+                    }
                 }
                 if event.keystroke.key == "escape" && this.preview_open && !this.settings_open {
                     let returned = this.workspace_preview.as_ref().is_some_and(|preview| {
@@ -6996,6 +7409,173 @@ mod tests {
         assert_eq!(navigator_window(20, 0, 8), 0..8);
         assert_eq!(navigator_window(20, 10, 8), 6..14);
         assert_eq!(navigator_window(20, 19, 8), 12..20);
+    }
+
+    #[gpui_kit::test]
+    fn session_timeline_view_renders_and_collapses_subagent_groups(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.update(crate::commands::init);
+        let window = cx.open_window(
+            gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(800.)),
+            super::YesSessions::new,
+        );
+        let app = window.root(cx).unwrap();
+        app.update(cx, |app, cx| {
+            app.sessions_generation += 1;
+            app.loading_sessions = false;
+            app.settings_open = false;
+            app.settings.sidebar_collapsed = true;
+            app.selected_app = AppType::Claude;
+            let mut root_messages = Vec::new();
+            let mut user = SessionMessage::text(
+                MessageType::User,
+                "2026-09-07T00:00:00Z",
+                "Investigate the bug",
+            );
+            user.content = Some("Investigate the bug".into());
+            root_messages.push(user);
+            let mut assistant = SessionMessage::text(
+                MessageType::Assistant,
+                "2026-09-07T00:00:04Z",
+                "Checking the files",
+            );
+            assistant.usage = Some(yes_core::model::TokenUsage {
+                input_tokens: Some(1200),
+                output_tokens: Some(200),
+                total_tokens: Some(1400),
+                cache_read_tokens: Some(1000),
+            });
+            root_messages.push(assistant);
+            let mut tool_use =
+                SessionMessage::text(MessageType::ToolUse, "2026-09-07T00:00:05Z", "");
+            tool_use.tool_name = Some("read".into());
+            tool_use.call_id = Some("call-1".into());
+            tool_use.tool_input = Some(
+                serde_json::json!({"file_path": "/repo/src/main.rs"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+            root_messages.push(tool_use);
+            let mut tool_result =
+                SessionMessage::text(MessageType::ToolResult, "2026-09-07T00:00:07Z", "");
+            tool_result.call_id = Some("call-1".into());
+            root_messages.push(tool_result);
+            let mut sub_use =
+                SessionMessage::text(MessageType::ToolUse, "2026-09-07T00:00:08Z", "");
+            sub_use.tool_name = Some("task".into());
+            sub_use.call_id = Some("call-2".into());
+            sub_use.tool_input = Some(
+                serde_json::json!({"description": "Review the fix"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+            sub_use.sub_agent_session_id = Some("child".into());
+            root_messages.push(sub_use);
+            let mut sub_result =
+                SessionMessage::text(MessageType::ToolResult, "2026-09-07T00:00:18Z", "");
+            sub_result.call_id = Some("call-2".into());
+            sub_result.sub_agent_session_id = Some("child".into());
+            root_messages.push(sub_result);
+            let mut root = session("timeline-root", None);
+            root.first_message = "Timeline root".into();
+            let root_detail = yes_core::SessionDetail {
+                subtree_usage: None,
+                session: root,
+                messages: root_messages,
+            };
+            let mut child = session("child", Some("timeline-root"));
+            child.first_message = "Review the fix".into();
+            let child_detail = yes_core::SessionDetail {
+                subtree_usage: None,
+                session: child,
+                messages: vec![SessionMessage::text(
+                    MessageType::Assistant,
+                    "2026-09-07T00:00:15Z",
+                    "Looks good",
+                )],
+            };
+            let timeline = yes_core::timeline::build_timeline(&root_detail, [&child_detail]);
+            let detail = std::sync::Arc::new(root_detail);
+            app.detail_view = super::SessionDetailView::Timeline;
+            app.timeline_source = Some(std::sync::Arc::downgrade(&detail));
+            app.timeline = Some(std::sync::Arc::new(timeline));
+            app.detail = Some(detail);
+            app.conversation_state
+                .update(cx, |state, cx| state.reset(6, cx));
+            cx.notify();
+        });
+        let mut visual = gpui_kit::VisualTestContext::from_window(*window, cx);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("session-timeline").is_some());
+        assert!(visual.debug_bounds("timeline-summary").is_some());
+        assert!(visual.debug_bounds("timeline-total-bar").is_some());
+        assert!(visual.debug_bounds("timeline-step-0").is_some());
+        assert!(visual.debug_bounds("timeline-step-3").is_some());
+        assert!(visual.debug_bounds("timeline-group-child").is_some());
+        assert!(visual.debug_bounds("timeline-step-5").is_some());
+        let toggle = visual
+            .debug_bounds("timeline-group-toggle-child")
+            .unwrap()
+            .center();
+        visual.simulate_click(toggle, Default::default());
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert!(app.timeline_collapsed.contains("child"));
+            assert!(app.timeline_selected.is_none());
+        });
+        assert!(visual.debug_bounds("timeline-group-child").is_some());
+        assert!(visual.debug_bounds("timeline-step-5").is_none());
+        visual.simulate_click(toggle, Default::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("timeline-step-5").is_some());
+        let row = visual.debug_bounds("timeline-step-1").unwrap().center();
+        visual.simulate_click(row, Default::default());
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.timeline_selected.as_ref().map(|s| s.path.clone()),
+                Some(vec![1])
+            );
+        });
+        assert!(visual.debug_bounds("timeline-detail-panel").is_some());
+        app.update(cx, |app, cx| app.step_timeline_selection(1, cx));
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.timeline_selected.as_ref().map(|s| s.path.clone()),
+                Some(vec![2])
+            );
+        });
+        app.update(cx, |app, cx| app.clear_timeline_selection(cx));
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert!(app.timeline_selected.is_none());
+        });
+        assert!(visual.debug_bounds("timeline-detail-panel").is_none());
+        let conversation = visual
+            .debug_bounds("session-view-conversation")
+            .unwrap()
+            .center();
+        visual.simulate_click(conversation, Default::default());
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.detail_view, super::SessionDetailView::Conversation);
+        });
+        assert!(visual.debug_bounds("conversation-viewport").is_some());
+        let timeline_button = visual
+            .debug_bounds("session-view-timeline")
+            .unwrap()
+            .center();
+        visual.simulate_click(timeline_button, Default::default());
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.detail_view, super::SessionDetailView::Timeline);
+        });
+        assert!(visual.debug_bounds("session-timeline").is_some());
     }
 
     #[test]

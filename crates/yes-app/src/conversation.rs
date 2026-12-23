@@ -1228,6 +1228,18 @@ fn tool_color(tool_type: ToolType, cx: &App) -> Hsla {
     .into()
 }
 
+pub(crate) fn tool_visual(tool_name: &str, cx: &App) -> (IconName, Hsla) {
+    (tool_icon(tool_name), tool_color(tool_type(tool_name), cx))
+}
+
+pub(crate) fn user_avatar_colors(cx: &App) -> (Hsla, Hsla) {
+    if cx.theme().mode.is_dark() {
+        (rgb(0x344763).into(), rgb(0xb8c9e4).into())
+    } else {
+        (rgb(0xdce5f2).into(), rgb(0x526986).into())
+    }
+}
+
 fn message_content(
     item: &IndexedMessage,
     language: Language,
