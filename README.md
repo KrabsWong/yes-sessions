@@ -8,13 +8,13 @@ Yes Sessions brings local history from CodeBuddy CLI, CodeBuddy CN, WorkBuddy, C
 
 | Dark | Light |
 | :--- | :--- |
-| <img width="500" alt="Yes Sessions dark mode" src="https://github.com/user-attachments/assets/acebcf76-6bd0-4eb7-99bf-47e1a024c494" /> | <img width="500" alt="Yes Sessions light mode" src="https://github.com/user-attachments/assets/650bce89-c6e4-4502-9769-56a83191e07a" /> |
+| <img width="500" alt="image" src="https://github.com/user-attachments/assets/1ac3ade6-cbae-4e4f-9843-5d90ea381f23" /> | <img width="500" alt="image" src="https://github.com/user-attachments/assets/b38748d7-37a4-467d-a430-ae11c24cb84a" /> |
 
 ### Token Usage Dashboard
 
 Track locally recorded usage across tools, projects, models, and sessions with **Bar** / **Line** trend charts, **Total** / **By model** / **Cache split** breakdowns, and cache hit rate metrics:
 
-<img width="900" alt="Yes Sessions token usage dashboard" src="docs/images/token-usage-dashboard.png" />
+<img width="500" alt="image" src="https://github.com/user-attachments/assets/fed4cc4b-9eaf-4056-8ce2-be7a7692aab3" />
 
 [Download](https://github.com/KrabsWong/yes-sessions/releases/latest) · [User guide](docs/en/USER_GUIDE.md) · [FAQ](docs/en/FAQ.md) · [Releases](docs/en/RELEASES.md) · [Report an issue](https://github.com/KrabsWong/yes-sessions/issues)
 
