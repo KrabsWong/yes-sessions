@@ -8,13 +8,13 @@ Yes Sessions 将 CodeBuddy CLI、CodeBuddy CN、WorkBuddy、Claude Code、OpenCo
 
 | Dark | Light |
 | :--- | :--- |
-| <img width="500" alt="Yes Sessions 深色模式" src="https://github.com/user-attachments/assets/c8c7c849-1d6e-463d-ad21-f956179da364" /> | <img width="500" alt="Yes Sessions 浅色模式" src="https://github.com/user-attachments/assets/8572e9d0-3c24-46e4-bf36-81a25fe912f4" /> |
+| <img width="500" alt="image" src="https://github.com/user-attachments/assets/a5687be9-090d-4a4b-a31f-8a5151680bf4" /> | <img width="500" alt="image" src="https://github.com/user-attachments/assets/f86185be-efb5-426e-8dfd-1f2d7bec5f9b" /> |
 
 ### Token 用量统计面板
 
 按工具、项目、模型与会话汇总本地记录的 Token 消耗，支持 **柱状图** / **折线图** 趋势展示、**总量** / **按模型** / **按缓存** 拆解以及缓存命中率统计：
 
-<img width="900" alt="Yes Sessions Token 用量统计面板" src="docs/images/token-usage-dashboard.png" />
+<img width="500" alt="image" src="https://github.com/user-attachments/assets/91c05d48-ae5e-4f56-8fe8-ac8dc87e62ae" />
 
 [下载安装](https://github.com/KrabsWong/yes-sessions/releases/latest) · [使用指南](docs/zh/USER_GUIDE.md) · [常见问题](docs/zh/FAQ.md) · [版本记录](docs/zh/RELEASES.md) · [反馈问题](https://github.com/KrabsWong/yes-sessions/issues)
 
