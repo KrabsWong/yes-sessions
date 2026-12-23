@@ -646,6 +646,20 @@ pub fn tr(language: Language, key: &str) -> &'static str {
         (Language::Zh, "settings.version") => "版本",
         (Language::Zh, "settings.experience") => "体验",
         (Language::Zh, "settings.experienceDescription") => "可选功能，增强您的浏览体验",
+        (Language::Zh, "settings.groupConversation") => "对话展示",
+        (Language::Zh, "settings.groupConversationDescription") => {
+            "控制对话内容与工具调用的显示方式"
+        }
+        (Language::Zh, "settings.groupSessionDetail") => "会话详情",
+        (Language::Zh, "settings.groupSessionDetailDescription") => {
+            "控制详情页的视图模式与头部操作"
+        }
+        (Language::Zh, "settings.groupSessionList") => "会话列表",
+        (Language::Zh, "settings.groupSessionListDescription") => "控制侧边栏会话列表的行为",
+        (Language::Zh, "settings.enableTimelineSwitcher") => "启用 Chat / Timeline 切换",
+        (Language::Zh, "settings.enableTimelineSwitcherDescription") => {
+            "在会话详情标题栏显示 Chat / Timeline 视图切换按钮"
+        }
         (Language::Zh, "settings.close") => "关闭",
         (Language::Zh, "settings.language") => "语言",
         (Language::Zh, "settings.languageDescription") => "选择界面显示语言",
@@ -779,6 +793,22 @@ pub fn tr(language: Language, key: &str) -> &'static str {
         (_, "settings.experience") => "Experience",
         (_, "settings.experienceDescription") => {
             "Optional features to enhance your browsing experience"
+        }
+        (_, "settings.groupConversation") => "Conversation",
+        (_, "settings.groupConversationDescription") => {
+            "Control how messages and tool activity are displayed"
+        }
+        (_, "settings.groupSessionDetail") => "Session detail",
+        (_, "settings.groupSessionDetailDescription") => {
+            "Control the detail view mode and header actions"
+        }
+        (_, "settings.groupSessionList") => "Session list",
+        (_, "settings.groupSessionListDescription") => {
+            "Control the behavior of the sidebar session list"
+        }
+        (_, "settings.enableTimelineSwitcher") => "Enable Chat / Timeline switcher",
+        (_, "settings.enableTimelineSwitcherDescription") => {
+            "Show the Chat / Timeline view toggle in the session detail header"
         }
         (_, "settings.close") => "Close",
         (_, "settings.language") => "Language",

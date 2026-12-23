@@ -48,6 +48,43 @@ impl TimelineStep {
     pub fn is_instant(&self) -> bool {
         matches!(self.kind, TimelineStepKind::User | TimelineStepKind::System)
     }
+
+    /// Lightweight copy for detail views: keeps step metadata and child summaries
+    /// without duplicating nested step trees.
+    pub fn selection_copy(&self) -> Self {
+        Self {
+            kind: self.kind,
+            session_id: self.session_id.clone(),
+            title: self.title.clone(),
+            summary: self.summary.clone(),
+            model: self.model.clone(),
+            start_ms: self.start_ms,
+            end_ms: self.end_ms,
+            duration_ms: self.duration_ms,
+            tokens: self.tokens.clone(),
+            message_index: self.message_index,
+            failed: self.failed,
+            child_session_id: self.child_session_id.clone(),
+            children: self
+                .children
+                .iter()
+                .map(|group| TimelineGroup {
+                    session_id: group.session_id.clone(),
+                    title: group.title.clone(),
+                    app_type: group.app_type,
+                    agent_type: group.agent_type.clone(),
+                    steps: Vec::new(),
+                    tokens: group.tokens.clone(),
+                    start_ms: group.start_ms,
+                    end_ms: group.end_ms,
+                    step_count: group.step_count,
+                    tool_count: group.tool_count,
+                    subagent_count: group.subagent_count,
+                    missing_children: Vec::new(),
+                })
+                .collect(),
+        }
+    }
 }
 
 /// A linked sub-agent session rendered underneath its spawn step.

@@ -8,6 +8,7 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName,
     button::{Button, ButtonVariants as _},
+    scroll::{Scrollbar, ScrollbarMode},
     text::TextView,
     tooltip::Tooltip,
 };
@@ -660,19 +661,15 @@ fn render_track(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_group(
+fn render_group_row(
     group: &TimelineGroup,
     language: Language,
     collapsed: &HashSet<String>,
     owner: WeakEntity<YesSessions>,
-    row_id: &mut usize,
+    current_row: usize,
     depth: usize,
-    path_prefix: &[usize],
-    selected_path: Option<&[usize]>,
     cx: &App,
 ) -> AnyElement {
-    let current_row = *row_id;
-    *row_id += 1;
     let is_collapsed = collapsed.contains(&group.session_id);
     let accent = subagent_color(cx);
     let indent = (depth as f32 * INDENT_STEP).min(MAX_INDENT);
@@ -805,56 +802,30 @@ fn render_group(
                     ))
                 }),
         );
-    let header = with_group_tooltip(
+    with_group_tooltip(
         header,
         group,
         language,
         group_duration.clone(),
         is_collapsed,
-    );
-    let mut container = div().v_flex().child(header);
-    if !is_collapsed {
-        let child_range = match (group.start_ms, group.end_ms) {
-            (Some(start), Some(end)) => Some((start, end)),
-            _ => None,
-        };
-        for (child_index, step) in group.steps.iter().enumerate() {
-            let mut child_path = path_prefix.to_vec();
-            child_path.push(child_index);
-            container = container.child(render_step(
-                step,
-                group.app_type,
-                language,
-                collapsed,
-                owner.clone(),
-                child_range,
-                row_id,
-                depth,
-                child_path,
-                selected_path,
-                cx,
-            ));
-        }
-    }
-    container.into_any_element()
+    )
+    .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_step(
+fn render_step_row(
     step: &TimelineStep,
     provider: AppType,
     language: Language,
     collapsed: &HashSet<String>,
     owner: WeakEntity<YesSessions>,
     range: Option<(i64, i64)>,
-    row_id: &mut usize,
+    current_row: usize,
     depth: usize,
     path: Vec<usize>,
     selected_path: Option<&[usize]>,
     cx: &App,
 ) -> AnyElement {
-    let current_row = *row_id;
-    *row_id += 1;
     let is_selected = selected_path.is_some_and(|selected| selected == path.as_slice());
     let color = bar_color(step, cx);
     let duration = duration_label(step);
@@ -1029,24 +1000,8 @@ fn render_step(
             },
         )
     });
-    let row = with_step_tooltip(row, step, provider, language, duration, tokens, toggle_hint);
-    let mut container = div().v_flex().child(row);
-    for (group_index, group) in step.children.iter().enumerate() {
-        let mut group_prefix = path.clone();
-        group_prefix.push(group_index);
-        container = container.child(render_group(
-            group,
-            language,
-            collapsed,
-            owner.clone(),
-            row_id,
-            depth + 1,
-            &group_prefix,
-            selected_path,
-            cx,
-        ));
-    }
-    container.into_any_element()
+    with_step_tooltip(row, step, provider, language, duration, tokens, toggle_hint)
+        .into_any_element()
 }
 
 fn render_total_bar(timeline: &SessionTimeline, language: Language, cx: &App) -> AnyElement {
@@ -1336,80 +1291,222 @@ fn render_summary(
         .into_any_element()
 }
 
-pub(crate) fn render_board(
+#[derive(Clone)]
+enum FlatTimelineRow {
+    Step {
+        path: Vec<usize>,
+        provider: AppType,
+        range: Option<(i64, i64)>,
+        depth: usize,
+    },
+    Group {
+        parent_path: Vec<usize>,
+        group_index: usize,
+        depth: usize,
+    },
+}
+
+fn flatten_visible_rows(
     timeline: &SessionTimeline,
+    provider: AppType,
+    collapsed: &HashSet<String>,
+) -> Vec<FlatTimelineRow> {
+    fn walk(
+        steps: &[TimelineStep],
+        prefix: &[usize],
+        provider: AppType,
+        range: Option<(i64, i64)>,
+        depth: usize,
+        collapsed: &HashSet<String>,
+        rows: &mut Vec<FlatTimelineRow>,
+    ) {
+        for (index, step) in steps.iter().enumerate() {
+            let mut path = prefix.to_vec();
+            path.push(index);
+            rows.push(FlatTimelineRow::Step {
+                path: path.clone(),
+                provider,
+                range,
+                depth,
+            });
+            for (group_index, group) in step.children.iter().enumerate() {
+                rows.push(FlatTimelineRow::Group {
+                    parent_path: path.clone(),
+                    group_index,
+                    depth: depth + 1,
+                });
+                if collapsed.contains(&group.session_id) {
+                    continue;
+                }
+                let mut group_prefix = path.clone();
+                group_prefix.push(group_index);
+                let child_range = match (group.start_ms, group.end_ms) {
+                    (Some(start), Some(end)) => Some((start, end)),
+                    _ => None,
+                };
+                walk(
+                    &group.steps,
+                    &group_prefix,
+                    group.app_type,
+                    child_range,
+                    depth + 1,
+                    collapsed,
+                    rows,
+                );
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    walk(
+        &timeline.steps,
+        &[],
+        provider,
+        range_for(timeline),
+        0,
+        collapsed,
+        &mut rows,
+    );
+    rows
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_board(
+    timeline: Arc<SessionTimeline>,
     provider: AppType,
     language: Language,
     collapsed: &HashSet<String>,
     selected_path: Option<&[usize]>,
+    scroll_handle: &UniformListScrollHandle,
     owner: WeakEntity<YesSessions>,
     content_max_width: Option<f32>,
     cx: &App,
 ) -> AnyElement {
-    let range = range_for(timeline);
+    let range = range_for(&timeline);
     let mut group_ids = Vec::new();
     collect_group_ids(&timeline.steps, &mut group_ids);
     let all_collapsed = !group_ids.is_empty() && group_ids.iter().all(|id| collapsed.contains(id));
-    let mut content = div()
+    let header = div()
         .w_full()
         .min_w(px(CONTENT_MIN_WIDTH))
+        .px_4()
+        .pt_4()
+        .pb_2()
         .v_flex()
         .gap_4()
-        .p_4()
         .child(render_summary(
-            timeline,
+            &timeline,
             language,
             &group_ids,
             all_collapsed,
             owner.clone(),
             cx,
         ));
+    let mut inner = div()
+        .w_full()
+        .min_w(px(CONTENT_MIN_WIDTH))
+        .h_full()
+        .min_h_0()
+        .v_flex()
+        .child(header);
     if timeline.steps.is_empty() {
-        content = content.child(
+        inner = inner.child(
             div()
+                .px_4()
                 .py_8()
                 .text_size(px(13.))
                 .text_color(cx.theme().muted_foreground)
                 .child(tr(language, "timeline.empty")),
         );
     } else {
-        let mut row_id = 0usize;
-        let mut rows = Vec::new();
-        for (index, step) in timeline.steps.iter().enumerate() {
-            rows.push(render_step(
-                step,
-                provider,
-                language,
-                collapsed,
-                owner.clone(),
-                range,
-                &mut row_id,
-                0,
-                vec![index],
-                selected_path,
-                cx,
-            ));
-        }
-        content = content.child(
+        let chart_header = div()
+            .debug_selector(|| "timeline-chart".into())
+            .w_full()
+            .min_w_0()
+            .px_4()
+            .v_flex()
+            .child(render_axis(language, range, cx))
+            .child(render_total_bar(&timeline, language, cx))
+            .child(div().h_flex().w_full().h(px(10.)));
+        inner = inner.child(chart_header);
+
+        let rows = flatten_visible_rows(&timeline, provider, collapsed);
+        let row_count = rows.len();
+        let list_timeline = timeline.clone();
+        let list_owner = owner.clone();
+        let list_collapsed = collapsed.clone();
+        let list_selected = selected_path.map(|path| path.to_vec());
+        let list = uniform_list("timeline-rows", row_count, move |range, _, cx| {
+            range
+                .map(|row_index| match &rows[row_index] {
+                    FlatTimelineRow::Step {
+                        path,
+                        provider,
+                        range,
+                        depth,
+                    } => resolve_step(&list_timeline, path).map_or_else(
+                        || div().h(px(ROW_HEIGHT)).into_any_element(),
+                        |step| {
+                            render_step_row(
+                                step,
+                                *provider,
+                                language,
+                                &list_collapsed,
+                                list_owner.clone(),
+                                *range,
+                                row_index,
+                                *depth,
+                                path.clone(),
+                                list_selected.as_deref(),
+                                cx,
+                            )
+                        },
+                    ),
+                    FlatTimelineRow::Group {
+                        parent_path,
+                        group_index,
+                        depth,
+                    } => resolve_step(&list_timeline, parent_path)
+                        .and_then(|step| step.children.get(*group_index))
+                        .map_or_else(
+                            || div().h(px(ROW_HEIGHT)).into_any_element(),
+                            |group| {
+                                render_group_row(
+                                    group,
+                                    language,
+                                    &list_collapsed,
+                                    list_owner.clone(),
+                                    row_index,
+                                    *depth,
+                                    cx,
+                                )
+                            },
+                        ),
+                })
+                .collect::<Vec<AnyElement>>()
+        })
+        .track_scroll(scroll_handle)
+        .size_full();
+        inner = inner.child(
             div()
-                .debug_selector(|| "timeline-chart".into())
+                .relative()
+                .flex_1()
+                .min_h_0()
                 .w_full()
-                .min_w_0()
-                .v_flex()
-                .child(render_axis(language, range, cx))
-                .child(render_total_bar(timeline, language, cx))
-                .child(div().h_flex().w_full().h(px(10.)))
-                .children(rows),
+                .px_4()
+                .pb_4()
+                .child(list)
+                .child(Scrollbar::vertical(scroll_handle).mode(ScrollbarMode::Always)),
         );
     }
-    let content = if let Some(max_width) = content_max_width {
+    let inner = if let Some(max_width) = content_max_width {
         div()
             .w_full()
+            .h_full()
             .flex()
             .justify_center()
-            .child(content.max_w(px(max_width)))
+            .child(inner.max_w(px(max_width)))
     } else {
-        content
+        inner
     };
     div()
         .id("session-timeline")
@@ -1417,8 +1514,8 @@ pub(crate) fn render_board(
         .flex_1()
         .min_h_0()
         .w_full()
-        .overflow_scroll()
-        .child(content)
+        .overflow_x_scroll()
+        .child(inner)
         .into_any_element()
 }
 

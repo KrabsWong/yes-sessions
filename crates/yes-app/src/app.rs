@@ -458,6 +458,7 @@ pub struct YesSessions {
     timeline_collapsed: HashSet<String>,
     timeline_selected: Option<crate::timeline::TimelineSelection>,
     timeline_drawer_generation: u64,
+    timeline_scroll: UniformListScrollHandle,
     conversation_cache: ConversationCache,
     conversation_state: Entity<MessageScrollerState>,
     parent_conversations: Vec<ParentConversation>,
@@ -563,6 +564,7 @@ impl YesSessions {
             timeline_collapsed: HashSet::new(),
             timeline_selected: None,
             timeline_drawer_generation: 0,
+            timeline_scroll: UniformListScrollHandle::new(),
             conversation_cache: ConversationCache::default(),
             conversation_state: cx.new(|cx| MessageScrollerState::new(0, cx)),
             parent_conversations: Vec::new(),
@@ -1013,6 +1015,14 @@ impl YesSessions {
         }
     }
 
+    fn apply_timeline_switcher_setting(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.enable_timeline_switcher {
+            self.detail_view = SessionDetailView::Conversation;
+            self.timeline_selected = None;
+        }
+        cx.notify();
+    }
+
     fn load_sessions(&mut self, cx: &mut Context<Self>) {
         self.agent_search = AgentSearch::default();
         self.agent_search_landing = None;
@@ -1169,6 +1179,7 @@ impl YesSessions {
         self.timeline_loading = false;
         self.timeline_collapsed.clear();
         self.timeline_selected = None;
+        self.timeline_scroll = UniformListScrollHandle::new();
         self.conversation_cache = ConversationCache::default();
         self.workspace_preview = None;
         self.preview_subscription = None;
@@ -1411,18 +1422,21 @@ impl YesSessions {
                     || session.uuid.as_deref() == Some(detail.session.id.as_str())
             })
             .and_then(|session| subtree_source_signature(session, &self.sessions));
-        if self.timeline_children_loaded && signature == self.timeline_children_signature {
-            let timeline = yes_core::timeline::build_timeline(
-                &detail,
-                self.timeline_children.iter().map(|child| child.as_ref()),
-            );
-            self.timeline = Some(Arc::new(timeline));
-            self.timeline_source = Some(Arc::downgrade(&detail));
-            self.refresh_timeline_selection();
-            cx.notify();
-            return;
-        }
+        // Rebuild off the UI thread so large sessions never stall live refresh.
+        let reuse_children =
+            self.timeline_children_loaded && signature == self.timeline_children_signature;
         let Some(provider) = self.registry.get(self.selected_app) else {
+            if reuse_children {
+                let timeline = yes_core::timeline::build_timeline(
+                    &detail,
+                    self.timeline_children.iter().map(|child| child.as_ref()),
+                );
+                self.timeline = Some(Arc::new(timeline));
+                self.timeline_source = Some(Arc::downgrade(&detail));
+                self.refresh_timeline_selection();
+                cx.notify();
+                return;
+            }
             let timeline = yes_core::timeline::build_timeline(&detail, std::iter::empty());
             self.timeline = Some(Arc::new(timeline));
             self.timeline_source = Some(Arc::downgrade(&detail));
@@ -1435,11 +1449,17 @@ impl YesSessions {
         self.timeline_loading = true;
         let generation = self.detail_generation;
         let sessions = self.sessions.clone();
+        let cached_children = self.timeline_children.clone();
+        let expected_root = detail.clone();
         let root = detail;
         let task = cx.background_executor().spawn(async move {
-            let children = crate::session_export::collect_bundle(root.clone(), sessions, provider)
-                .map(|bundle| bundle.details.into_iter().skip(1).collect::<Vec<_>>())
-                .unwrap_or_default();
+            let children = if reuse_children {
+                cached_children
+            } else {
+                crate::session_export::collect_bundle(root.clone(), sessions, provider)
+                    .map(|bundle| bundle.details.into_iter().skip(1).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            };
             let timeline = yes_core::timeline::build_timeline(
                 &root,
                 children.iter().map(|child| child.as_ref()),
@@ -1460,18 +1480,12 @@ impl YesSessions {
                 let Some(detail) = this.detail.clone() else {
                     return;
                 };
-                let timeline = if this
-                    .timeline_source
-                    .as_ref()
-                    .is_some_and(|source| source.ptr_eq(&Arc::downgrade(&detail)))
-                {
-                    timeline
-                } else {
-                    yes_core::timeline::build_timeline(
-                        &detail,
-                        this.timeline_children.iter().map(|child| child.as_ref()),
-                    )
-                };
+                if !Arc::ptr_eq(&detail, &expected_root) {
+                    // The detail changed while this build ran; rebuild on the background executor.
+                    this.ensure_timeline(cx);
+                    cx.notify();
+                    return;
+                }
                 this.timeline = Some(Arc::new(timeline));
                 this.timeline_source = Some(Arc::downgrade(&detail));
                 this.refresh_timeline_selection();
@@ -1488,7 +1502,7 @@ impl YesSessions {
         if let Some(timeline) = self.timeline.as_ref()
             && let Some(step) = crate::timeline::resolve_step(timeline, &selection.path)
         {
-            selection.step = step.clone();
+            selection.step = step.selection_copy();
             self.timeline_selected = Some(selection);
         }
     }
@@ -1513,7 +1527,7 @@ impl YesSessions {
             .timeline
             .as_ref()
             .and_then(|timeline| crate::timeline::resolve_step(timeline, &path))
-            .cloned()
+            .map(|step| step.selection_copy())
         else {
             return;
         };
@@ -1573,7 +1587,9 @@ impl YesSessions {
         let Some(path) = paths.get(next_index).cloned() else {
             return;
         };
-        let Some(step) = crate::timeline::resolve_step(&timeline, &path).cloned() else {
+        let Some(step) =
+            crate::timeline::resolve_step(&timeline, &path).map(|step| step.selection_copy())
+        else {
             return;
         };
         let provider = self.timeline_step_provider(&step);
@@ -3792,56 +3808,101 @@ impl YesSessions {
         let scroller = scroller.jump_button(false).with_row_style(row_style);
         let show_jump = unread > 0 || self.conversation_state.read(cx).is_scrolled_up();
         let navigator = self.render_user_navigator(&detail.messages, &layout, cx);
-        let timeline_body = (self.detail_view == SessionDetailView::Timeline).then(|| {
-            match self.timeline.as_ref() {
-                Some(timeline) => {
-                    let board = crate::timeline::render_board(
-                        timeline,
-                        detail.session.app_type,
+        let timeline_enabled = self.settings.enable_timeline_switcher;
+        let timeline_selected = timeline_enabled && self.detail_view == SessionDetailView::Timeline;
+        let timeline_body = timeline_selected.then(|| match self.timeline.as_ref() {
+            Some(timeline) => {
+                let board = crate::timeline::render_board(
+                    timeline.clone(),
+                    detail.session.app_type,
+                    language,
+                    &self.timeline_collapsed,
+                    self.timeline_selected
+                        .as_ref()
+                        .map(|selection| selection.path.as_slice()),
+                    &self.timeline_scroll,
+                    cx.weak_entity(),
+                    content_max_width,
+                    cx,
+                );
+                let panel = self.timeline_selected.as_ref().map(|selection| {
+                    crate::timeline::render_detail_panel(
+                        selection,
+                        Some(detail.as_ref()),
+                        &self.timeline_children,
                         language,
-                        &self.timeline_collapsed,
-                        self.timeline_selected
-                            .as_ref()
-                            .map(|selection| selection.path.as_slice()),
+                        self.timeline_drawer_generation,
                         cx.weak_entity(),
-                        content_max_width,
                         cx,
-                    );
-                    let panel = self.timeline_selected.as_ref().map(|selection| {
-                        crate::timeline::render_detail_panel(
-                            selection,
-                            Some(detail.as_ref()),
-                            &self.timeline_children,
-                            language,
-                            self.timeline_drawer_generation,
-                            cx.weak_entity(),
-                            cx,
-                        )
-                    });
-                    div()
-                        .relative()
-                        .flex()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .child(board)
-                        .when_some(panel, |view, panel| view.child(panel))
-                        .into_any_element()
-                }
-                None => div()
+                    )
+                });
+                div()
+                    .relative()
+                    .flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .debug_selector(|| "timeline-loading".into())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(13.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(tr(language, "timeline.loading"))
-                    .into_any_element(),
+                    .child(board)
+                    .when_some(panel, |view, panel| view.child(panel))
+                    .into_any_element()
             }
+            None => div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .debug_selector(|| "timeline-loading".into())
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .text_color(cx.theme().muted_foreground)
+                .child(tr(language, "timeline.loading"))
+                .into_any_element(),
         });
+        let detail_view_toggle = div()
+            .debug_selector(|| "session-view-toggle".into())
+            .flex_none()
+            .h_flex()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(8.))
+            .bg(cx.theme().muted.opacity(0.65))
+            .child(
+                Button::new("session-view-conversation")
+                    .debug_selector(|| "session-view-conversation".into())
+                    .ghost()
+                    .compact()
+                    .h(px(24.))
+                    .px_2()
+                    .text_size(px(11.))
+                    .selected(!timeline_selected)
+                    .label(tr(language, "timeline.viewConversation"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.detail_view != SessionDetailView::Conversation {
+                            this.detail_view = SessionDetailView::Conversation;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                Button::new("session-view-timeline")
+                    .debug_selector(|| "session-view-timeline".into())
+                    .ghost()
+                    .compact()
+                    .h(px(24.))
+                    .px_2()
+                    .text_size(px(11.))
+                    .selected(timeline_selected)
+                    .label(tr(language, "timeline.viewTimeline"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.detail_view != SessionDetailView::Timeline {
+                            this.detail_view = SessionDetailView::Timeline;
+                            this.ensure_timeline(cx);
+                        }
+                        cx.notify();
+                    })),
+            );
         div()
             .flex_1()
             .h_full()
@@ -3909,7 +3970,8 @@ impl YesSessions {
                                                 .overflow_hidden()
                                                 .child(title_view),
                                         ),
-                                ),
+                                )
+                                .when(timeline_enabled, |view| view.child(detail_view_toggle)),
                         )
                         .child(
                             div().mt_2().v_flex().gap_1().child(
@@ -3999,69 +4061,6 @@ impl YesSessions {
                                             ),
                                         ))
                                     })
-                                    .child(
-                                        div()
-                                            .debug_selector(|| "session-view-toggle".into())
-                                            .ml_2()
-                                            .flex_none()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                Button::new("session-view-conversation")
-                                                    .debug_selector(|| {
-                                                        "session-view-conversation".into()
-                                                    })
-                                                    .ghost()
-                                                    .compact()
-                                                    .h(px(24.))
-                                                    .px_2()
-                                                    .text_size(px(11.))
-                                                    .selected(
-                                                        self.detail_view
-                                                            == SessionDetailView::Conversation,
-                                                    )
-                                                    .label(tr(
-                                                        language,
-                                                        "timeline.viewConversation",
-                                                    ))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        if this.detail_view
-                                                            != SessionDetailView::Conversation
-                                                        {
-                                                            this.detail_view =
-                                                                SessionDetailView::Conversation;
-                                                            cx.notify();
-                                                        }
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("session-view-timeline")
-                                                    .debug_selector(|| {
-                                                        "session-view-timeline".into()
-                                                    })
-                                                    .ghost()
-                                                    .compact()
-                                                    .h(px(24.))
-                                                    .px_2()
-                                                    .text_size(px(11.))
-                                                    .selected(
-                                                        self.detail_view
-                                                            == SessionDetailView::Timeline,
-                                                    )
-                                                    .label(tr(language, "timeline.viewTimeline"))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        if this.detail_view
-                                                            != SessionDetailView::Timeline
-                                                        {
-                                                            this.detail_view =
-                                                                SessionDetailView::Timeline;
-                                                            this.ensure_timeline(cx);
-                                                        }
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    )
                                     .child(div().flex_1())
                                     .when(
                                         export_provider.is_some()
@@ -4187,55 +4186,51 @@ impl YesSessions {
                 })
             })
             .when_some(timeline_body, |view, body| view.child(body))
-            .when(
-                self.detail_view == SessionDetailView::Conversation,
-                |view| {
-                    view.child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .debug_selector(|| "conversation-viewport".into())
-                            .child(scroller.size_full())
-                            .child(navigator)
-                            .when(show_jump, |view| {
-                                view.child(
-                                    div()
-                                        .absolute()
-                                        .bottom_4()
-                                        .left_0()
-                                        .right(px(if has_navigator { 44. } else { 0. }))
-                                        .flex()
-                                        .justify_center()
-                                        .child(
-                                            Button::new("conversation-jump-latest")
-                                                .debug_selector(|| {
-                                                    "conversation-jump-latest".into()
-                                                })
-                                                .rounded_full()
-                                                .primary()
-                                                .h(px(32.))
-                                                .px_4()
-                                                .py_2()
-                                                .shadow_lg()
-                                                .when(unread == 0, |button| {
-                                                    button
-                                                        .accessibility_label(tr(
-                                                            language,
-                                                            "sessions.jumpLatest",
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(12.))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .child(tr(
-                                                                    language,
-                                                                    "sessions.jumpLatest",
-                                                                )),
-                                                        )
-                                                })
-                                                .when(unread > 0, |button| {
-                                                    button
+            .when(!timeline_selected, |view| {
+                view.child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .debug_selector(|| "conversation-viewport".into())
+                        .child(scroller.size_full())
+                        .child(navigator)
+                        .when(show_jump, |view| {
+                            view.child(
+                                div()
+                                    .absolute()
+                                    .bottom_4()
+                                    .left_0()
+                                    .right(px(if has_navigator { 44. } else { 0. }))
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        Button::new("conversation-jump-latest")
+                                            .debug_selector(|| "conversation-jump-latest".into())
+                                            .rounded_full()
+                                            .primary()
+                                            .h(px(32.))
+                                            .px_4()
+                                            .py_2()
+                                            .shadow_lg()
+                                            .when(unread == 0, |button| {
+                                                button
+                                                    .accessibility_label(tr(
+                                                        language,
+                                                        "sessions.jumpLatest",
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .child(tr(
+                                                                language,
+                                                                "sessions.jumpLatest",
+                                                            )),
+                                                    )
+                                            })
+                                            .when(unread > 0, |button| {
+                                                button
                                                 .accessibility_label(
                                                     tr(language, "sessions.newMessages")
                                                         .replace("{count}", &unread.to_string()),
@@ -4311,21 +4306,19 @@ impl YesSessions {
                                                                 ),
                                                         ),
                                                 )
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.unread_message_count = 0;
-                                                    this.conversation_state
-                                                        .update(cx, |state, cx| {
-                                                            state.scroll_to_end(cx)
-                                                        });
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                )
-                            }),
-                    )
-                },
-            )
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.unread_message_count = 0;
+                                                this.conversation_state.update(cx, |state, cx| {
+                                                    state.scroll_to_end(cx)
+                                                });
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                        }),
+                )
+            })
             .into_any_element()
     }
 
@@ -4506,6 +4499,11 @@ impl YesSessions {
                     )
                     .child(
                         div()
+                            .id("settings-content")
+                            .debug_selector(|| "settings-content".into())
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
                             .px_6()
                             .pt_4()
                             .pb_8()
@@ -4809,74 +4807,129 @@ impl YesSessions {
                                 )
                             })
                             .when(tab == SettingsTab::Experience, |view| {
-                                view.gap_4()
+                                view.gap_5()
                                     .child(
                                         div()
                                             .text_sm()
                                             .text_color(cx.theme().muted_foreground)
                                             .child(tr(language, "settings.experienceDescription")),
                                     )
-                                    .child(self.boolean_setting(
-                                        "title-marquee",
-                                        IconName::CaseSensitive,
-                                        tr(language, "settings.titleMarquee"),
-                                        tr(language, "settings.titleMarqueeDescription"),
-                                        self.settings.enable_title_marquee,
-                                        |settings| &mut settings.enable_title_marquee,
-                                        Self::ignore_setting_change,
+                                    .child(self.experience_group(
+                                        "settings.groupConversation",
+                                        "settings.groupConversationDescription",
+                                        vec![
+                                            self.chat_layout_setting(cx).into_any_element(),
+                                            self.boolean_setting(
+                                                "show-thinking",
+                                                IconName::Asterisk,
+                                                tr(language, "settings.showThinking"),
+                                                tr(language, "settings.showThinkingDescription"),
+                                                self.settings.show_thinking_content,
+                                                |settings| &mut settings.show_thinking_content,
+                                                Self::ignore_setting_change,
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                            self.boolean_setting(
+                                                "collapse-bash",
+                                                IconName::SquareTerminal,
+                                                tr(language, "settings.collapseBash"),
+                                                tr(language, "settings.collapseBashDescription"),
+                                                self.settings.collapse_bash_blocks,
+                                                |settings| &mut settings.collapse_bash_blocks,
+                                                Self::ignore_setting_change,
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                        ],
                                         cx,
                                     ))
-                                    .child(self.boolean_setting(
-                                        "collapse-bash",
-                                        IconName::SquareTerminal,
-                                        tr(language, "settings.collapseBash"),
-                                        tr(language, "settings.collapseBashDescription"),
-                                        self.settings.collapse_bash_blocks,
-                                        |settings| &mut settings.collapse_bash_blocks,
-                                        Self::ignore_setting_change,
+                                    .child(self.experience_group(
+                                        "settings.groupSessionDetail",
+                                        "settings.groupSessionDetailDescription",
+                                        vec![
+                                            self.boolean_setting(
+                                                "timeline-switcher",
+                                                IconName::ChartPie,
+                                                tr(language, "settings.enableTimelineSwitcher"),
+                                                tr(
+                                                    language,
+                                                    "settings.enableTimelineSwitcherDescription",
+                                                ),
+                                                self.settings.enable_timeline_switcher,
+                                                |settings| &mut settings.enable_timeline_switcher,
+                                                Self::apply_timeline_switcher_setting,
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                            self.boolean_setting(
+                                                "export-action",
+                                                IconName::ExternalLink,
+                                                tr(language, "settings.showExportAction"),
+                                                tr(
+                                                    language,
+                                                    "settings.showExportActionDescription",
+                                                ),
+                                                self.settings.show_export_action,
+                                                |settings| &mut settings.show_export_action,
+                                                Self::ignore_setting_change,
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                            self.boolean_setting(
+                                                "resume-action",
+                                                IconName::Play,
+                                                tr(language, "settings.showResumeAction"),
+                                                tr(
+                                                    language,
+                                                    "settings.showResumeActionDescription",
+                                                ),
+                                                self.settings.show_resume_action,
+                                                |settings| &mut settings.show_resume_action,
+                                                Self::ignore_setting_change,
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                        ],
                                         cx,
                                     ))
-                                    .child(self.boolean_setting(
-                                        "show-thinking",
-                                        IconName::Asterisk,
-                                        tr(language, "settings.showThinking"),
-                                        tr(language, "settings.showThinkingDescription"),
-                                        self.settings.show_thinking_content,
-                                        |settings| &mut settings.show_thinking_content,
-                                        Self::ignore_setting_change,
+                                    .child(self.experience_group(
+                                        "settings.groupSessionList",
+                                        "settings.groupSessionListDescription",
+                                        vec![
+                                            self.boolean_setting(
+                                                "title-marquee",
+                                                IconName::CaseSensitive,
+                                                tr(language, "settings.titleMarquee"),
+                                                tr(
+                                                    language,
+                                                    "settings.titleMarqueeDescription",
+                                                ),
+                                                self.settings.enable_title_marquee,
+                                                |settings| &mut settings.enable_title_marquee,
+                                                Self::ignore_setting_change,
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                            self.boolean_setting(
+                                                "include-archived-sessions",
+                                                IconName::Inbox,
+                                                tr(language, "settings.includeArchivedSessions"),
+                                                tr(
+                                                    language,
+                                                    "settings.includeArchivedSessionsDescription",
+                                                ),
+                                                self.settings.include_archived_opencode_sessions,
+                                                |settings| {
+                                                    &mut settings.include_archived_opencode_sessions
+                                                },
+                                                Self::apply_archived_sessions_setting,
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                        ],
                                         cx,
                                     ))
-                                    .child(self.boolean_setting(
-                                        "export-action",
-                                        IconName::ExternalLink,
-                                        tr(language, "settings.showExportAction"),
-                                        tr(language, "settings.showExportActionDescription"),
-                                        self.settings.show_export_action,
-                                        |settings| &mut settings.show_export_action,
-                                        Self::ignore_setting_change,
-                                        cx,
-                                    ))
-                                    .child(self.boolean_setting(
-                                        "resume-action",
-                                        IconName::Play,
-                                        tr(language, "settings.showResumeAction"),
-                                        tr(language, "settings.showResumeActionDescription"),
-                                        self.settings.show_resume_action,
-                                        |settings| &mut settings.show_resume_action,
-                                        Self::ignore_setting_change,
-                                        cx,
-                                    ))
-                                    .child(self.boolean_setting(
-                                        "include-archived-sessions",
-                                        IconName::Inbox,
-                                        tr(language, "settings.includeArchivedSessions"),
-                                        tr(language, "settings.includeArchivedSessionsDescription"),
-                                        self.settings.include_archived_opencode_sessions,
-                                        |settings| &mut settings.include_archived_opencode_sessions,
-                                        Self::apply_archived_sessions_setting,
-                                        cx,
-                                    ))
-                                    .child(self.chat_layout_setting(cx))
                             })
                             .when(tab == SettingsTab::Terminal, |view| {
                                 view.gap_4()
@@ -4953,6 +5006,55 @@ impl YesSessions {
             .into_any_element()
     }
 
+    fn experience_group(
+        &self,
+        title: &'static str,
+        description: &'static str,
+        rows: Vec<AnyElement>,
+        cx: &App,
+    ) -> AnyElement {
+        let language = self.settings.language;
+        let mut list = div()
+            .w_full()
+            .v_flex()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .overflow_hidden();
+        for (index, row) in rows.into_iter().enumerate() {
+            if index > 0 {
+                list = list.child(div().w_full().h(px(1.)).bg(cx.theme().border.opacity(0.55)));
+            }
+            list = list.child(row);
+        }
+        div()
+            .debug_selector(move || format!("settings-group-{title}").into())
+            .v_flex()
+            .gap_2()
+            .w_full()
+            .child(
+                div()
+                    .v_flex()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child(tr(language, title)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(tr(language, description)),
+                    ),
+            )
+            .child(list)
+            .into_any_element()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn boolean_setting(
         &self,
@@ -4973,21 +5075,15 @@ impl YesSessions {
             .items_center()
             .justify_start()
             .gap_3()
-            .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(if value {
-                cx.theme().primary.opacity(0.5)
-            } else {
-                cx.theme().border
-            })
+            .px_4()
+            .py_3()
             .bg(if value {
-                cx.theme().button
+                cx.theme().button.opacity(0.55)
             } else {
-                cx.theme().background
+                cx.theme().transparent
             })
             .cursor_pointer()
-            .hover(|style| style.bg(cx.theme().accent.opacity(0.5)))
+            .hover(|style| style.bg(cx.theme().accent.opacity(0.35)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let current = field(&mut this.settings);
                 *current = !*current;
@@ -4998,7 +5094,7 @@ impl YesSessions {
             .child(
                 div()
                     .flex_none()
-                    .size(px(36.))
+                    .size(px(32.))
                     .rounded_md()
                     .flex()
                     .items_center()
@@ -5013,7 +5109,7 @@ impl YesSessions {
                     } else {
                         cx.theme().muted_foreground
                     })
-                    .child(Icon::new(icon).size(px(16.))),
+                    .child(Icon::new(icon).size(px(15.))),
             )
             .child(
                 div()
@@ -5062,21 +5158,15 @@ impl YesSessions {
             .items_center()
             .justify_start()
             .gap_3()
-            .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(if enabled {
-                cx.theme().primary.opacity(0.5)
-            } else {
-                cx.theme().border
-            })
+            .px_4()
+            .py_3()
             .bg(if enabled {
-                cx.theme().button
+                cx.theme().button.opacity(0.55)
             } else {
-                cx.theme().background
+                cx.theme().transparent
             })
             .cursor_pointer()
-            .hover(|style| style.bg(cx.theme().accent.opacity(0.5)))
+            .hover(|style| style.bg(cx.theme().accent.opacity(0.35)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.set_chat_layout(
                     if enabled {
@@ -5090,7 +5180,7 @@ impl YesSessions {
             .child(
                 div()
                     .flex_none()
-                    .size(px(36.))
+                    .size(px(32.))
                     .rounded_md()
                     .flex()
                     .items_center()
@@ -5105,7 +5195,7 @@ impl YesSessions {
                     } else {
                         cx.theme().muted_foreground
                     })
-                    .child(Icon::new(IconName::LayoutDashboard).size(px(16.))),
+                    .child(Icon::new(IconName::LayoutDashboard).size(px(15.))),
             )
             .child(
                 div()
@@ -5347,7 +5437,8 @@ impl Render for YesSessions {
                     cx.stop_propagation();
                     return;
                 }
-                if this.detail_view == SessionDetailView::Timeline
+                if this.settings.enable_timeline_switcher
+                    && this.detail_view == SessionDetailView::Timeline
                     && this.timeline_selected.is_some()
                     && !this.settings_open
                     && !this.dashboard_open
@@ -5822,6 +5913,125 @@ mod tests {
         visual.run_until_parked();
         assert!(visual.debug_bounds("export-session").is_none());
         assert!(visual.debug_bounds("resume-session").is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn timeline_switcher_setting_controls_header_toggle_and_persists(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{px, size};
+        use std::sync::Arc;
+        use yes_core::SettingsStore as CoreSettingsStore;
+
+        let root = std::env::temp_dir().join(format!(
+            "yes-sessions-timeline-switcher-setting-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = CoreSettingsStore::new(root.join("settings.json"));
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(1200.), px(800.)), super::YesSessions::new);
+        let app = window.root(cx).unwrap();
+        app.update(cx, |app, cx| {
+            app.sessions_generation += 1;
+            app.loading_sessions = false;
+            app.settings_store = CoreSettingsStore::new(root.join("settings.json"));
+            app.settings_open = false;
+            app.preview_open = false;
+            app.dashboard_open = false;
+            app.settings.sidebar_collapsed = true;
+            app.settings.enable_timeline_switcher = false;
+            app.settings_tab = super::SettingsTab::Experience;
+            app.selected_app = AppType::Claude;
+            let detail = yes_core::SessionDetail {
+                subtree_usage: None,
+                session: session("timeline-switcher-setting", None),
+                messages: vec![SessionMessage::text(
+                    MessageType::User,
+                    "2026-09-10T00:00:00Z",
+                    "Check the timeline switcher",
+                )],
+            };
+            app.detail = Some(Arc::new(detail));
+            app.conversation_state
+                .update(cx, |state, cx| state.reset(1, cx));
+            cx.notify();
+        });
+        let mut visual = gpui_kit::VisualTestContext::from_window(*window, cx);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("session-view-toggle").is_none());
+
+        app.update(cx, |app, cx| {
+            app.settings_open = true;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        assert!(
+            visual
+                .debug_bounds("settings-group-settings.groupConversation")
+                .is_some()
+        );
+        assert!(
+            visual
+                .debug_bounds("settings-group-settings.groupSessionDetail")
+                .is_some()
+        );
+        assert!(
+            visual
+                .debug_bounds("settings-group-settings.groupSessionList")
+                .is_some()
+        );
+        let settings_content = visual.debug_bounds("settings-content").unwrap();
+        assert!(settings_content.size.height <= px(800.));
+        let toggle = visual.debug_bounds("timeline-switcher").unwrap();
+        visual.simulate_click(toggle.center(), Default::default());
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert!(app.settings.enable_timeline_switcher);
+        });
+        assert!(store.load().enable_timeline_switcher);
+
+        app.update(cx, |app, cx| {
+            app.settings_open = false;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("session-view-toggle").is_some());
+        let timeline = visual
+            .debug_bounds("session-view-timeline")
+            .unwrap()
+            .center();
+        visual.simulate_click(timeline, Default::default());
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.detail_view, super::SessionDetailView::Timeline);
+        });
+
+        app.update(cx, |app, cx| {
+            app.settings_open = true;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        let toggle = visual.debug_bounds("timeline-switcher").unwrap();
+        visual.simulate_click(toggle.center(), Default::default());
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert!(!app.settings.enable_timeline_switcher);
+            assert_eq!(app.detail_view, super::SessionDetailView::Conversation);
+            assert!(app.timeline_selected.is_none());
+        });
+        assert!(!store.load().enable_timeline_switcher);
+        app.update(cx, |app, cx| {
+            app.settings_open = false;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("session-view-toggle").is_none());
+        assert!(visual.debug_bounds("conversation-viewport").is_some());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -7044,6 +7254,7 @@ mod tests {
             app.sessions_generation += 1;
             app.loading_sessions = false;
             app.settings.sidebar_collapsed = true;
+            app.settings.enable_timeline_switcher = true;
             app.settings_open = false;
             let mut item = session("title-wrap", Some("parent"));
             item.agent_type = Some("Plan".into());
@@ -7057,9 +7268,11 @@ mod tests {
         visual.simulate_resize(size(px(440.), px(700.)));
         let narrow = visual.debug_bounds("session-detail-title").unwrap();
         assert!(narrow.size.height > wide.size.height);
-        assert!(narrow.right() <= px(440.));
+        let toggle = visual.debug_bounds("session-view-toggle").unwrap();
+        assert!(narrow.right() <= toggle.left());
+        assert!(toggle.right() <= px(440.));
         let back = visual.debug_bounds("back-to-parent").unwrap();
-        assert_eq!(back.left(), px(440.) - narrow.right());
+        assert!(back.left() < narrow.left());
         assert_eq!(back.top(), narrow.top());
         assert_eq!(back.size.width, px(24.));
         assert!(back.right() < narrow.left());
@@ -7427,6 +7640,7 @@ mod tests {
             app.loading_sessions = false;
             app.settings_open = false;
             app.settings.sidebar_collapsed = true;
+            app.settings.enable_timeline_switcher = true;
             app.selected_app = AppType::Claude;
             let mut root_messages = Vec::new();
             let mut user = SessionMessage::text(
