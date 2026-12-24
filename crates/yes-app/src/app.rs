@@ -2119,7 +2119,12 @@ impl YesSessions {
             }
         }
         for values in children.values_mut() {
-            values.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+            values.sort_by(|left, right| {
+                right
+                    .created_at
+                    .cmp(&left.created_at)
+                    .then_with(|| left.id.cmp(&right.id))
+            });
         }
         let mut sessions = self
             .sessions
@@ -2129,8 +2134,8 @@ impl YesSessions {
             .collect::<Vec<_>>();
         sessions.sort_by(|left, right| {
             right
-                .updated_at
-                .cmp(&left.updated_at)
+                .created_at
+                .cmp(&left.created_at)
                 .then_with(|| left.id.cmp(&right.id))
         });
         let mut groups: Vec<(String, Vec<Session>)> = Vec::new();
@@ -7371,6 +7376,7 @@ mod tests {
                     (0..25)
                         .map(|index| {
                             let mut item = session(&format!("item-{index:02}"), None);
+                            item.created_at = 1_700_000_000_000 - index;
                             item.updated_at = 1_700_000_000_000 - index;
                             item.directory = Some(PathBuf::from("/workspace/project"));
                             item
