@@ -85,6 +85,19 @@ fn source_file_signature(path: PathBuf) -> Option<SourceFileSignature> {
     })
 }
 
+fn sidebar_session_title(session: &Session, title: String) -> String {
+    if session.kind != yes_core::model::SessionKind::Subagent {
+        return title;
+    }
+    session
+        .agent_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|agent| !agent.is_empty())
+        .map(|agent| format!("[{agent}] {title}"))
+        .unwrap_or(title)
+}
+
 fn detail_source_signature(session: &Session) -> Option<DetailSourceSignature> {
     let primary = source_file_signature(session.file_path.clone())?;
     let sqlite_wal = matches!(session.app_type, AppType::OpenCode | AppType::Cursor).then(|| {
@@ -2694,10 +2707,18 @@ impl YesSessions {
                                         });
                                 };
                                 let is_selected = selected.as_deref() == Some(session.id.as_str());
-                                let title = if session.first_message.is_empty() {
+                                let is_subagent =
+                                    session.kind == yes_core::model::SessionKind::Subagent;
+                                let base_title = if session.first_message.is_empty() {
                                     session.file_name.clone()
                                 } else {
                                     session.first_message.clone()
+                                };
+                                let title = sidebar_session_title(&session, base_title);
+                                let trailing_agent = if is_subagent {
+                                    None
+                                } else {
+                                    session.agent_type.clone()
                                 };
                                 let timestamp = Local
                                     .timestamp_millis_opt(session.updated_at)
@@ -2706,8 +2727,6 @@ impl YesSessions {
                                     .unwrap_or_default();
                                 let id = session.id.clone();
                                 let hovered_id = session.id.clone();
-                                let is_subagent =
-                                    session.kind == yes_core::model::SessionKind::Subagent;
                                 let children_expanded = expanded_parents.contains(&session.id);
                                 let transition =
                                     parent_transition.as_ref().map(|(id, started, expanding)| {
@@ -2875,7 +2894,7 @@ impl YesSessions {
                                                     .overflow_hidden()
                                                     .child(title_element),
                                             )
-                                            .when_some(session.agent_type.clone(), |view, agent| {
+                                            .when_some(trailing_agent, |view, agent| {
                                                 view.child(
                                                     div()
                                                         .rounded(px(4.))
@@ -5582,7 +5601,8 @@ mod tests {
     use super::{
         ancestor_session_ids, detail_source_signature, directory_group_labels, format_count,
         mermaid_sources_changed, navigator_preview, navigator_window, selection_after_refresh,
-        session_directory_group_key, unread_after_refresh, update_conversation_scroll,
+        session_directory_group_key, sidebar_session_title, unread_after_refresh,
+        update_conversation_scroll,
     };
     use yes_core::{AppType, MessageType, Session, SessionMessage, model::SessionKind};
 
@@ -7010,6 +7030,26 @@ mod tests {
             update_conversation_scroll(state, 8, 9, cx);
             assert!(state.is_following_tail());
         });
+    }
+
+    #[test]
+    fn sidebar_subagent_title_prefixes_agent_type() {
+        let mut child = session("child", Some("root"));
+        assert_eq!(
+            sidebar_session_title(&child, "Investigate layout".into()),
+            "Investigate layout"
+        );
+        child.agent_type = Some("explorer".into());
+        assert_eq!(
+            sidebar_session_title(&child, "Investigate layout".into()),
+            "[explorer] Investigate layout"
+        );
+        let mut main = session("root", None);
+        main.agent_type = Some("Planner".into());
+        assert_eq!(
+            sidebar_session_title(&main, "Main task".into()),
+            "Main task"
+        );
     }
 
     #[test]

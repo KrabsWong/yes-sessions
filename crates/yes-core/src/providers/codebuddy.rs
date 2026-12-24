@@ -223,6 +223,27 @@ impl CodeBuddyProvider {
             .collect()
     }
 
+    fn subagent_agent_name(records: &[Value]) -> Option<String> {
+        records.iter().take(64).find_map(|value| {
+            (value
+                .pointer("/providerData/isSubAgent")
+                .and_then(Value::as_bool)
+                == Some(true))
+            .then(|| Self::string(value.pointer("/providerData/agent")))
+            .flatten()
+        })
+    }
+
+    pub(super) fn child_agent_name(records: &[Value]) -> Option<String> {
+        Self::subagent_agent_name(records).or_else(|| {
+            records.iter().take(64).find_map(|value| {
+                Self::string(value.pointer("/providerData/agent"))
+                    .map(|agent| agent.trim().to_owned())
+                    .filter(|agent| !agent.is_empty())
+            })
+        })
+    }
+
     fn string(value: Option<&Value>) -> Option<String> {
         value
             .and_then(Value::as_str)
@@ -761,14 +782,7 @@ impl CodeBuddyProvider {
             .iter()
             .take(64)
             .find_map(|value| Self::string(value.get("sessionId")));
-        let agent_type = records.iter().take(64).find_map(|value| {
-            (value
-                .pointer("/providerData/isSubAgent")
-                .and_then(Value::as_bool)
-                == Some(true))
-            .then(|| Self::string(value.pointer("/providerData/agent")))
-            .flatten()
-        });
+        let agent_type = Self::subagent_agent_name(&records);
         let relative = discovered
             .path
             .strip_prefix(&discovered.project_root)

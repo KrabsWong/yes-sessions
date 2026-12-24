@@ -477,6 +477,22 @@ impl ClaudeProvider {
         .then(|| (parent.to_owned(), agent.to_owned()))
     }
 
+    fn child_agent_type(path: &Path) -> Option<String> {
+        Self::child_identity(path)?;
+        let meta = fs::read_to_string(path.with_extension("meta.json")).ok()?;
+        let value = serde_json::from_str::<Value>(&meta).ok()?;
+        ["agentType", "agent_type", "agent", "subagentType"]
+            .into_iter()
+            .find_map(|key| {
+                value
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            })
+    }
+
     fn child_files(&self, parent: &Path) -> Vec<PathBuf> {
         let Ok(entries) = fs::read_dir(parent.with_extension("").join("subagents")) else {
             return Vec::new();
@@ -530,6 +546,20 @@ impl ClaudeProvider {
             .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
             .collect::<Vec<_>>();
         let child = Self::child_identity(path);
+        let agent_type = if child.is_some() {
+            Self::child_agent_type(path).or_else(|| {
+                records.iter().find_map(|record| {
+                    record
+                        .get("attributionAgent")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned)
+                })
+            })
+        } else {
+            None
+        };
         if child.is_some() {
             for record in &mut records {
                 record["isSidechain"] = json!(false);
@@ -644,7 +674,7 @@ impl ClaudeProvider {
                 SessionKind::Main
             },
             parent_session_id: child.map(|(parent, _)| parent),
-            agent_type: None,
+            agent_type,
             archived: false,
             is_worktree,
         })
@@ -1204,6 +1234,11 @@ mod tests {
                 ],
             );
         }
+        fs::write(
+            children.join("agent-aaa.meta.json"),
+            json!({"agentType": "Explore", "description": "Analyze videos"}).to_string(),
+        )
+        .unwrap();
         let provider = ClaudeProvider::with_root(root.clone());
         let sessions = provider.sessions().unwrap();
         assert_eq!(sessions.len(), 3);
@@ -1211,6 +1246,7 @@ mod tests {
         let child = sessions.iter().find(|s| s.id == child_id).unwrap();
         assert_eq!(child.kind, SessionKind::Subagent);
         assert_eq!(child.parent_session_id.as_deref(), Some(parent));
+        assert_eq!(child.agent_type.as_deref(), Some("Explore"));
         assert_eq!(child.first_message, "Analyze videos");
         let detail = provider.session_detail(&child_id).unwrap().unwrap();
         assert_eq!(detail.messages.len(), 2);
