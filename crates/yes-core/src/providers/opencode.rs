@@ -32,6 +32,7 @@ struct SessionRow {
     message_count: usize,
     parent_id: Option<String>,
     archived: bool,
+    agent: String,
 }
 
 impl Default for OpenCodeProvider {
@@ -402,8 +403,8 @@ impl OpenCodeProvider {
         let is_worktree = row.project_id.as_deref().is_some_and(|project_id| {
             worktrees.contains(&(project_id.to_owned(), normalized_directory.to_owned()))
         }) || crate::workspace::is_git_worktree(&directory);
-        // OpenCode appends the role to generated child titles; show it as a badge.
-        let (title, agent_type) = if kind == SessionKind::Subagent {
+        // Keep the session role visible for subagents; older databases may lack the column.
+        let (title, parsed_agent) = if kind == SessionKind::Subagent {
             row.title
                 .strip_suffix(" subagent)")
                 .and_then(|title| title.rsplit_once(" (@"))
@@ -411,6 +412,14 @@ impl OpenCodeProvider {
                 .unwrap_or_else(|| (row.title.clone(), None))
         } else {
             (row.title.clone(), None)
+        };
+        let agent_type = if kind == SessionKind::Subagent {
+            let column_agent = row.agent.trim();
+            (!column_agent.is_empty())
+                .then(|| column_agent.to_owned())
+                .or(parsed_agent)
+        } else {
+            None
         };
         Session {
             id: row.id,
@@ -459,10 +468,15 @@ impl SessionProvider for OpenCodeProvider {
             } else {
                 "NULL"
             };
+            let agent_column = if Self::has_column(&connection, table, "agent") {
+                "COALESCE(s.agent, '')"
+            } else {
+                "''"
+            };
             let mut statement = connection.prepare(&format!(
                 "SELECT s.id, s.directory, COALESCE(s.title, ''), s.time_created, s.time_updated, \
                  (SELECT COUNT(*) FROM {messages} m WHERE m.session_id = s.id), s.parent_id, \
-                 (s.time_archived IS NOT NULL), {project_id} \
+                 (s.time_archived IS NOT NULL), {project_id}, {agent_column} \
                  FROM {table} s WHERE (?1 OR s.time_archived IS NULL) {exclude_migrated}"
             ))?;
             let rows = statement.query_map(params![self.include_archived], |row| {
@@ -476,6 +490,7 @@ impl SessionProvider for OpenCodeProvider {
                     parent_id: row.get(6)?,
                     archived: row.get(7)?,
                     project_id: row.get(8)?,
+                    agent: row.get(9)?,
                 })
             })?;
             for row in rows {
@@ -495,15 +510,20 @@ impl SessionProvider for OpenCodeProvider {
             } else {
                 "NULL"
             };
+            let agent_column = if Self::has_column(&connection, table, "agent") {
+                "COALESCE(agent, '')"
+            } else {
+                "''"
+            };
             let row = connection.query_row(
                 &format!("SELECT id, directory, COALESCE(title, ''), time_created, time_updated, parent_id, \
-                 (time_archived IS NOT NULL), {project_id} FROM {table} WHERE id = ?1"),
+                 (time_archived IS NOT NULL), {project_id}, {agent_column} FROM {table} WHERE id = ?1"),
                 params![session_id],
                 |row| Ok(SessionRow {
                     id: row.get(0)?, directory: row.get(1)?, title: row.get(2)?,
                     created_at: row.get(3)?, updated_at: row.get(4)?,
                     message_count: 0, parent_id: row.get(5)?, archived: row.get(6)?,
-                    project_id: row.get(7)?,
+                    project_id: row.get(7)?, agent: row.get(8)?,
                 }),
             ).optional()?;
             let Some(row) = row else { continue };
@@ -2171,5 +2191,44 @@ mod tests {
             .path()
             .join("missing-opencode.db");
         assert!(open_linked_db(&missing).is_none());
+    }
+
+    #[test]
+    fn session_agent_column_supplies_subagent_type_without_title_suffix() {
+        let path =
+            std::env::temp_dir().join(format!("yes-opencode-agent-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                r#"
+            CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER,
+                time_updated INTEGER, time_archived INTEGER, parent_id TEXT, agent TEXT
+            );
+            CREATE TABLE session_message (
+                id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT
+            );
+            INSERT INTO session_v2 VALUES
+                ('parent', '/tmp', 'Main', 1, 2, NULL, NULL, 'build'),
+                ('child', '/tmp', 'Inspect layout', 1, 2, NULL, 'parent', 'explorer');
+            "#,
+            )
+            .unwrap();
+        drop(connection);
+        let provider = OpenCodeProvider::with_database_path(path.clone());
+        let sessions = provider.sessions().unwrap();
+        let child = sessions
+            .iter()
+            .find(|session| session.id == "child")
+            .unwrap();
+        assert_eq!(child.first_message, "Inspect layout");
+        assert_eq!(child.agent_type.as_deref(), Some("explorer"));
+        let main = sessions
+            .iter()
+            .find(|session| session.id == "parent")
+            .unwrap();
+        assert_eq!(main.agent_type, None);
+        let _ = std::fs::remove_file(&path);
     }
 }

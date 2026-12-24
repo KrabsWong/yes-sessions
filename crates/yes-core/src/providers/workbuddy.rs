@@ -146,12 +146,15 @@ impl SessionProvider for WorkBuddyProvider {
                     let Some(child_id) = child_path.file_stem().and_then(|s| s.to_str()) else {
                         continue;
                     };
+                    let summary_records = CodeBuddyProvider::summary_values(&child_path);
+                    let child_agent = CodeBuddyProvider::child_agent_name(&summary_records);
                     let mut child = parent.clone();
                     child.id = child_id.to_owned();
                     child.uuid = Some(child.id.clone());
                     child.file_name = child.id.clone();
                     child.last_message.clear();
-                    child.first_message = CodeBuddyProvider::summary_values(&child_path)
+                    child.agent_type = child_agent;
+                    child.first_message = summary_records
                         .iter()
                         .filter(|record| {
                             record.get("type").and_then(Value::as_str) == Some("message")
@@ -258,7 +261,7 @@ mod tests {
         let prefix = [
             json!({"type":"message","role":"assistant","content":"Not the task"}),
             json!({"type":"message","role":"user","content":"  \n"}),
-            json!({"type":"message","role":"user","content":[{"type":"input_text","text":prompt}]}),
+            json!({"type":"message","role":"user","providerData":{"agent":"Explore","isSubAgent":true},"content":[{"type":"input_text","text":prompt}]}),
         ]
         .iter()
         .map(|record| format!("{record}\n"))
@@ -273,6 +276,7 @@ mod tests {
             .unwrap();
         assert!(titled.first_message.starts_with("目标：检查 业务埋点 中"));
         assert_eq!(titled.first_message.chars().count(), 100);
+        assert_eq!(titled.agent_type.as_deref(), Some("Explore"));
         assert!(!titled.first_message.contains('\n'));
         assert_eq!(titled.id, child.id);
         assert_eq!(

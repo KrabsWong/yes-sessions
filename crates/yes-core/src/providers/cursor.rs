@@ -3,13 +3,14 @@ use std::{
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::UNIX_EPOCH,
 };
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, FixedOffset, Local, NaiveDateTime, SecondsFormat, TimeZone, Utc};
-use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
+use regex::Regex;
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params, types::Value as SqlValue};
 use serde_json::{Map, Value};
 use walkdir::WalkDir;
 
@@ -25,7 +26,8 @@ const MAX_EDIT_DIFF_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CursorProvider {
-    projects_root: PathBuf,
+    projects_roots: Vec<PathBuf>,
+    host_sessions_root: Option<PathBuf>,
     state_db_paths: Vec<PathBuf>,
     logs_root: Option<PathBuf>,
     log_usage_cache: Arc<Mutex<Option<LogUsageCache>>>,
@@ -117,6 +119,9 @@ struct TranscriptFile {
     path: PathBuf,
     project_encoded: String,
     modified: i64,
+    kind: SessionKind,
+    parent_session_id: Option<String>,
+    agent_type: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -130,8 +135,17 @@ impl Default for CursorProvider {
         let home = dirs::home_dir().unwrap_or_default();
         let data_dir =
             dirs::data_dir().unwrap_or_else(|| home.join("Library").join("Application Support"));
+        let grok_home = std::env::var_os("GROK_HOME")
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| home.join(".grok"));
+        let agent_host_root = grok_home.join("agent-host-daemon");
         Self {
-            projects_root: home.join(".cursor").join("projects"),
+            projects_roots: vec![
+                agent_host_root.join("projects"),
+                home.join(".cursor").join("projects"),
+            ],
+            host_sessions_root: Some(agent_host_root.join("sessions")),
             state_db_paths: default_state_db_paths(),
             logs_root: Some(data_dir.join("Cursor").join("logs")),
             log_usage_cache: Arc::new(Mutex::new(None)),
@@ -163,11 +177,17 @@ fn default_state_db_paths() -> Vec<PathBuf> {
 impl CursorProvider {
     pub fn with_paths(projects_root: PathBuf, state_db_paths: Vec<PathBuf>) -> Self {
         Self {
-            projects_root,
+            projects_roots: vec![projects_root],
+            host_sessions_root: None,
             state_db_paths,
             logs_root: None,
             log_usage_cache: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_host_sessions_root(mut self, root: PathBuf) -> Self {
+        self.host_sessions_root = Some(root);
+        self
     }
 
     pub fn with_logs_root(mut self, logs_root: PathBuf) -> Self {
@@ -231,61 +251,143 @@ impl CursorProvider {
 
     fn transcript_files(&self) -> HashMap<String, TranscriptFile> {
         let mut files = HashMap::new();
-        let Ok(projects) = fs::read_dir(&self.projects_root) else {
-            return files;
-        };
-        for project in projects.filter_map(Result::ok) {
-            if !project.file_type().is_ok_and(|kind| kind.is_dir()) {
-                continue;
-            }
-            let project_encoded = project.file_name().to_string_lossy().into_owned();
-            if project_encoded.starts_with('.') {
-                continue;
-            }
-            let Ok(sessions) = fs::read_dir(project.path().join("agent-transcripts")) else {
+        for root in &self.projects_roots {
+            let Ok(projects) = fs::read_dir(root) else {
                 continue;
             };
-            for session_dir in sessions.filter_map(Result::ok) {
-                if !session_dir.file_type().is_ok_and(|kind| kind.is_dir()) {
+            for project in projects.filter_map(Result::ok) {
+                if !project.file_type().is_ok_and(|kind| kind.is_dir()) {
                     continue;
                 }
-                let Ok(files_in_dir) = fs::read_dir(session_dir.path()) else {
+                let project_encoded = project.file_name().to_string_lossy().into_owned();
+                if project_encoded.starts_with('.') {
+                    continue;
+                }
+                let Ok(sessions) = fs::read_dir(project.path().join("agent-transcripts")) else {
                     continue;
                 };
-                for file in files_in_dir.filter_map(Result::ok) {
-                    let path = file.path();
-                    if !path.is_file()
-                        || path.extension().and_then(|ext| ext.to_str()) != Some("jsonl")
-                    {
+                for session_dir in sessions.filter_map(Result::ok) {
+                    if !session_dir.file_type().is_ok_and(|kind| kind.is_dir()) {
                         continue;
                     }
-                    let Some(id) = path
-                        .file_stem()
-                        .and_then(|stem| stem.to_str())
-                        .map(str::to_owned)
-                    else {
+                    let session_id = session_dir.file_name().to_string_lossy().into_owned();
+                    let Ok(entries) = fs::read_dir(session_dir.path()) else {
                         continue;
                     };
-                    if !is_safe_session_id(&id) {
-                        continue;
-                    }
-                    let modified = file_modified_ms(&path);
-                    let candidate = TranscriptFile {
-                        id: id.clone(),
-                        path,
-                        project_encoded: project_encoded.clone(),
-                        modified,
-                    };
-                    match files.get(&id) {
-                        Some(existing) if existing.modified >= modified => {}
-                        _ => {
-                            files.insert(id, candidate);
+                    for entry in entries.filter_map(Result::ok) {
+                        let path = entry.path();
+                        if path.is_file() {
+                            insert_transcript_file(
+                                &mut files,
+                                path,
+                                &project_encoded,
+                                SessionKind::Main,
+                                None,
+                                None,
+                            );
+                        } else if path.is_dir()
+                            && path.file_name().is_some_and(|name| name == "subagents")
+                            && is_safe_session_id(&session_id)
+                        {
+                            let subagent_types = self.subagent_types_for_parent(&session_id);
+                            let Ok(subagents) = fs::read_dir(&path) else {
+                                continue;
+                            };
+                            for subagent in subagents.filter_map(Result::ok) {
+                                insert_transcript_file(
+                                    &mut files,
+                                    subagent.path(),
+                                    &project_encoded,
+                                    SessionKind::Subagent,
+                                    Some(&session_id),
+                                    Some(&subagent_types),
+                                );
+                            }
                         }
                     }
                 }
             }
         }
         files
+    }
+
+    fn host_metas(&self) -> HashMap<String, DbMeta> {
+        let mut metas = HashMap::new();
+        let Some(root) = self.host_sessions_root.as_deref() else {
+            return metas;
+        };
+        let Ok(entries) = fs::read_dir(root) else {
+            return metas;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if !is_safe_session_id(&id) {
+                continue;
+            }
+            let meta_path = entry.path().join("meta.json");
+            let Ok(text) = fs::read_to_string(&meta_path) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let mut meta = DbMeta::new(&id, &meta_path);
+            meta.title = non_empty_string(value.get("title"));
+            if let Some(created_at) = value
+                .get("createdAtMs")
+                .and_then(value_i64)
+                .filter(|timestamp| *timestamp > 0)
+            {
+                meta.created_at = created_at;
+            }
+            if let Some(updated_at) = value
+                .get("updatedAtMs")
+                .and_then(value_i64)
+                .filter(|timestamp| *timestamp > 0)
+            {
+                meta.updated_at = updated_at;
+            }
+            meta.archived = value.get("isArchived").and_then(Value::as_bool) == Some(true);
+            meta.directory = value
+                .get("workspacePaths")
+                .and_then(Value::as_array)
+                .and_then(|paths| {
+                    paths.iter().find_map(|path| {
+                        path.as_str()
+                            .map(str::trim)
+                            .filter(|path| !path.is_empty())
+                            .map(PathBuf::from)
+                    })
+                });
+            metas.insert(id, meta);
+        }
+        metas
+    }
+
+    fn search_transcript_path(&self, path: &Path) -> Result<PathBuf> {
+        for root in &self.projects_roots {
+            if let Ok(found) = super::search_path(root, path) {
+                return Ok(found);
+            }
+        }
+        anyhow::bail!("Session file is outside its provider root")
+    }
+
+    fn subagent_types_for_parent(&self, parent_id: &str) -> HashMap<String, String> {
+        let Some(root) = self.host_sessions_root.as_deref() else {
+            return HashMap::new();
+        };
+        let db_path = root.join(parent_id).join("session.sqlite");
+        if !db_path.is_file() {
+            return HashMap::new();
+        }
+        let Ok(connection) = Self::open_connection(&db_path) else {
+            return HashMap::new();
+        };
+        subagent_types_from_session_db(&connection)
     }
 
     fn session_from_meta(
@@ -338,6 +440,13 @@ impl CursorProvider {
         let is_worktree = directory
             .as_deref()
             .is_some_and(crate::workspace::is_git_worktree);
+        let kind = if meta.is_subagent
+            || transcript.is_some_and(|file| file.kind == SessionKind::Subagent)
+        {
+            SessionKind::Subagent
+        } else {
+            SessionKind::Main
+        };
         Session {
             id: meta.id.clone(),
             app_type: AppType::Cursor,
@@ -350,13 +459,12 @@ impl CursorProvider {
             last_message,
             directory,
             uuid: Some(meta.id.clone()),
-            kind: if meta.is_subagent {
-                SessionKind::Subagent
-            } else {
-                SessionKind::Main
-            },
-            parent_session_id: None,
-            agent_type: meta.agent_type.clone(),
+            kind,
+            parent_session_id: transcript.and_then(|file| file.parent_session_id.clone()),
+            agent_type: meta
+                .agent_type
+                .clone()
+                .or_else(|| transcript.and_then(|file| file.agent_type.clone())),
             archived: meta.archived,
             is_worktree,
         }
@@ -394,9 +502,9 @@ impl CursorProvider {
             last_message: title,
             directory,
             uuid: Some(transcript.id.clone()),
-            kind: SessionKind::Main,
-            parent_session_id: None,
-            agent_type: None,
+            kind: transcript.kind,
+            parent_session_id: transcript.parent_session_id.clone(),
+            agent_type: transcript.agent_type.clone(),
             archived: false,
             is_worktree,
         }
@@ -419,6 +527,12 @@ impl CursorProvider {
                     Some(existing) => existing.merge_missing(meta),
                     None => merged = Some(meta),
                 }
+            }
+        }
+        if let Some(meta) = self.host_metas().remove(session_id) {
+            match merged.as_mut() {
+                Some(existing) => existing.merge_missing(meta),
+                None => merged = Some(meta),
             }
         }
         Ok(merged)
@@ -547,7 +661,7 @@ impl CursorProvider {
         } else {
             self.session_from_transcript_only(transcript, &summary, &[])
         };
-        let path = super::search_path(&self.projects_root, &transcript.path)?;
+        let path = self.search_transcript_path(&transcript.path)?;
         self.detail_from_transcript_path(&session, &path)
     }
 }
@@ -558,7 +672,8 @@ impl SessionProvider for CursorProvider {
     }
 
     fn is_available(&self) -> bool {
-        self.projects_root.is_dir() || self.state_db_paths.iter().any(|path| path.is_file())
+        self.projects_roots.iter().any(|root| root.is_dir())
+            || self.state_db_paths.iter().any(|path| path.is_file())
     }
 
     fn sessions(&self) -> Result<Vec<Session>> {
@@ -575,6 +690,14 @@ impl SessionProvider for CursorProvider {
                     None => {
                         metas.insert(id, meta);
                     }
+                }
+            }
+        }
+        for (id, meta) in self.host_metas() {
+            match metas.get_mut(&id) {
+                Some(existing) => existing.merge_missing(meta),
+                None => {
+                    metas.insert(id, meta);
                 }
             }
         }
@@ -640,7 +763,7 @@ impl SessionProvider for CursorProvider {
             .extension()
             .is_some_and(|extension| extension == "jsonl")
         {
-            let path = super::search_path(&self.projects_root, &session.file_path)?;
+            let path = self.search_transcript_path(&session.file_path)?;
             anyhow::ensure!(
                 path.file_stem().and_then(|stem| stem.to_str()) == Some(session.id.as_str()),
                 "Session path does not match its ID or provider"
@@ -650,6 +773,138 @@ impl SessionProvider for CursorProvider {
         self.ensure_allowed_db_path(&session.file_path)?;
         self.load_db_detail(&session.id, Some(session))
     }
+}
+
+fn insert_transcript_file(
+    files: &mut HashMap<String, TranscriptFile>,
+    path: PathBuf,
+    project_encoded: &str,
+    kind: SessionKind,
+    parent_session_id: Option<&str>,
+    subagent_types: Option<&HashMap<String, String>>,
+) {
+    if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+        return;
+    }
+    let Some(id) = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    if !is_safe_session_id(&id) {
+        return;
+    }
+    let modified = file_modified_ms(&path);
+    let agent_type = subagent_types.and_then(|types| types.get(&id)).cloned();
+    let candidate = TranscriptFile {
+        id: id.clone(),
+        path,
+        project_encoded: project_encoded.to_owned(),
+        modified,
+        kind,
+        parent_session_id: parent_session_id.map(str::to_owned),
+        agent_type,
+    };
+    match files.get(&id) {
+        Some(existing) if existing.modified >= modified => {}
+        _ => {
+            files.insert(id, candidate);
+        }
+    }
+}
+
+static SUBAGENT_AGENT_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"Agent ID:\s*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
+    )
+    .expect("valid subagent agent ID pattern")
+});
+
+fn subagent_types_from_session_db(connection: &Connection) -> HashMap<String, String> {
+    let mut calls = HashMap::<String, String>::new();
+    let mut agent_ids = HashMap::<String, String>::new();
+    let Ok(mut statement) =
+        connection.prepare("SELECT value FROM cursorDiskKV WHERE key LIKE 'agentKv:blob:%'")
+    else {
+        return HashMap::new();
+    };
+    let Ok(rows) = statement.query_map([], |row| row.get::<_, SqlValue>(0)) else {
+        return HashMap::new();
+    };
+    for raw in rows.flatten() {
+        let bytes = match raw {
+            SqlValue::Blob(bytes) => bytes,
+            SqlValue::Text(text) => text.into_bytes(),
+            _ => continue,
+        };
+        if !bytes.starts_with(b"{") {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let Some(content) = value.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        match value.get("role").and_then(Value::as_str) {
+            Some("assistant") => {
+                for item in content {
+                    if item.get("type").and_then(Value::as_str) != Some("tool-call") {
+                        continue;
+                    }
+                    let Some(call_id) = item.get("toolCallId").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(args) = item.get("args") else {
+                        continue;
+                    };
+                    let agent_type = args
+                        .get("subagent_type")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            args.pointer("/arguments/subagent_type")
+                                .and_then(Value::as_str)
+                        })
+                        .map(str::trim)
+                        .filter(|agent_type| !agent_type.is_empty());
+                    if let Some(agent_type) = agent_type {
+                        calls.insert(call_id.to_owned(), agent_type.to_owned());
+                    }
+                }
+            }
+            Some("tool") => {
+                for item in content {
+                    if item.get("type").and_then(Value::as_str) != Some("tool-result") {
+                        continue;
+                    }
+                    let Some(call_id) = item.get("toolCallId").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(result) = item.get("result").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(captures) = SUBAGENT_AGENT_ID.captures(result) else {
+                        continue;
+                    };
+                    let Some(agent_id) = captures.get(1) else {
+                        continue;
+                    };
+                    agent_ids.insert(call_id.to_owned(), agent_id.as_str().to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    agent_ids
+        .into_iter()
+        .filter_map(|(call_id, agent_id)| {
+            calls
+                .get(&call_id)
+                .map(|agent_type| (agent_id, agent_type.clone()))
+        })
+        .collect()
 }
 
 fn is_safe_session_id(id: &str) -> bool {
@@ -3280,5 +3535,139 @@ mod tests {
         let detail = provider.session_detail(id).unwrap().unwrap();
         assert_eq!(detail.messages.len(), 1);
         assert_eq!(detail.messages[0].content.as_deref(), Some("Hello there"));
+    }
+
+    #[test]
+    fn reads_grok_agent_host_sessions_with_meta_and_subagents() {
+        let temp = tempfile::tempdir().unwrap();
+        let projects_root = temp.path().join(".grok/agent-host-daemon/projects");
+        let sessions_root = temp.path().join(".grok/agent-host-daemon/sessions");
+        let parent_id = "44444444-4444-4444-8444-444444444444";
+        let child_id = "55555555-5555-4555-8555-555555555555";
+        let workspace = "/tmp/yes-grok-demo";
+        let project_dir = projects_root
+            .join("tmp-yes-grok-demo")
+            .join("agent-transcripts");
+        let parent_dir = project_dir.join(parent_id);
+        fs::create_dir_all(parent_dir.join("subagents")).unwrap();
+        let record = |query: &str| {
+            serde_json::json!({
+                "role": "user",
+                "message": {"content": [{"type": "text", "text": format!("<user_query>{query}</user_query>")}]}
+            })
+            .to_string()
+        };
+        fs::write(
+            parent_dir.join(format!("{parent_id}.jsonl")),
+            format!("{}\n", record("Parent question")),
+        )
+        .unwrap();
+        fs::write(
+            parent_dir
+                .join("subagents")
+                .join(format!("{child_id}.jsonl")),
+            format!("{}\n", record("Child question")),
+        )
+        .unwrap();
+
+        let parent_meta_dir = sessions_root.join(parent_id);
+        fs::create_dir_all(&parent_meta_dir).unwrap();
+        let connection = Connection::open(parent_meta_dir.join("session.sqlite")).unwrap();
+        connection
+            .execute_batch("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);")
+            .unwrap();
+        let call = serde_json::json!({
+            "role": "assistant",
+            "content": [{
+                "type": "tool-call",
+                "toolCallId": "call-1",
+                "toolName": "CallDynamicTool",
+                "args": {
+                    "toolName": "Task",
+                    "arguments": {"subagent_type": "explorer"}
+                }
+            }]
+        });
+        let result = serde_json::json!({
+            "role": "tool",
+            "content": [{
+                "type": "tool-result",
+                "toolCallId": "call-1",
+                "toolName": "CallDynamicTool",
+                "result": format!("This is the output of the subagent.\n\nAgent ID: {child_id} (can be used with resume)")
+            }]
+        });
+        for (key, value) in [("call", call), ("result", result)] {
+            connection
+                .execute(
+                    "INSERT INTO cursorDiskKV (key, value) VALUES (?1, ?2)",
+                    params![
+                        format!("agentKv:blob:{key}"),
+                        serde_json::to_vec(&value).unwrap()
+                    ],
+                )
+                .unwrap();
+        }
+        drop(connection);
+        fs::write(
+            parent_meta_dir.join("meta.json"),
+            serde_json::json!({
+                "sessionId": parent_id,
+                "title": "Grok Build session",
+                "createdAtMs": 1_795_000_000_000i64,
+                "updatedAtMs": 1_795_000_100_000i64,
+                "isArchived": false,
+                "workspacePaths": [workspace]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let child_meta_dir = sessions_root.join(child_id);
+        fs::create_dir_all(&child_meta_dir).unwrap();
+        fs::write(
+            child_meta_dir.join("meta.json"),
+            serde_json::json!({
+                "sessionId": child_id,
+                "createdAtMs": 1_795_000_010_000i64,
+                "updatedAtMs": 1_795_000_020_000i64,
+                "workspacePaths": [workspace]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let provider = CursorProvider::with_paths(projects_root, vec![])
+            .with_host_sessions_root(sessions_root);
+        let sessions = provider.sessions().unwrap();
+        assert_eq!(sessions.len(), 2);
+        let parent = sessions
+            .iter()
+            .find(|session| session.id == parent_id)
+            .unwrap();
+        assert_eq!(parent.first_message, "Grok Build session");
+        assert_eq!(parent.created_at, 1_795_000_000_000);
+        assert_eq!(parent.updated_at, 1_795_000_100_000);
+        assert_eq!(parent.directory.as_deref(), Some(Path::new(workspace)));
+        assert_eq!(parent.kind, SessionKind::Main);
+        let child = sessions
+            .iter()
+            .find(|session| session.id == child_id)
+            .unwrap();
+        assert_eq!(child.first_message, "Child question");
+        assert_eq!(child.kind, SessionKind::Subagent);
+        assert_eq!(child.parent_session_id.as_deref(), Some(parent_id));
+        assert_eq!(child.agent_type.as_deref(), Some("explorer"));
+        let detail = provider.session_detail(parent_id).unwrap().unwrap();
+        assert_eq!(detail.messages.len(), 1);
+        assert_eq!(
+            detail.messages[0].content.as_deref(),
+            Some("Parent question")
+        );
+        let child_detail = provider.session_detail(child_id).unwrap().unwrap();
+        assert_eq!(child_detail.messages.len(), 1);
+        assert_eq!(
+            child_detail.messages[0].content.as_deref(),
+            Some("Child question")
+        );
     }
 }
