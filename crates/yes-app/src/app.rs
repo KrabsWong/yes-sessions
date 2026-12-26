@@ -2715,6 +2715,8 @@ impl YesSessions {
                                     session.first_message.clone()
                                 };
                                 let title = sidebar_session_title(&session, base_title);
+                                let has_title = !title.trim().is_empty();
+                                let generating_title = tr(language, "sessions.generatingTitle");
                                 let trailing_agent = if is_subagent {
                                     None
                                 } else {
@@ -2761,12 +2763,42 @@ impl YesSessions {
                                     .chars()
                                     .map(|character| if character.is_ascii() { 6.5 } else { 12. })
                                     .sum::<f32>();
-                                let accessibility_title = title.clone();
-                                let marquee_distance = (title_width - 190.).max(0.);
-                                let should_marquee = marquee_enabled
+                                let accessibility_title = if has_title {
+                                    title.clone()
+                                } else {
+                                    generating_title.to_owned()
+                                };
+                                let marquee_distance = if has_title {
+                                    (title_width - 190.).max(0.)
+                                } else {
+                                    0.
+                                };
+                                let should_marquee = has_title
+                                    && marquee_enabled
                                     && marquee_session_id.as_deref() == Some(session.id.as_str())
                                     && marquee_distance > 0.;
-                                let title_element = if should_marquee {
+                                let title_element = if !has_title {
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .debug_selector(|| "session-title-generating".into())
+                                        .child(generating_title)
+                                        .with_animation(
+                                            ("session-title-generating", index),
+                                            Animation::new(Duration::from_millis(1400))
+                                                .repeat()
+                                                .with_max_fps(30.),
+                                            |element, phase| {
+                                                let wave = (phase * std::f32::consts::TAU).cos()
+                                                    * 0.5
+                                                    + 0.5;
+                                                element.opacity(0.35 + wave * 0.5)
+                                            },
+                                        )
+                                        .into_any_element()
+                                } else if should_marquee {
                                     let duration = 3.5 + marquee_distance / 45.;
                                     div()
                                         .w(px(title_width.max(1.)))
