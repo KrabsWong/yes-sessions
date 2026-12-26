@@ -3570,11 +3570,13 @@ impl YesSessions {
             .and_then(|detail| detail.session.directory.as_ref())
             .map(|directory| detail_directory_label(directory));
         let model = detail.as_ref().and_then(|detail| {
-            detail
-                .messages
-                .iter()
-                .rev()
-                .find_map(|message| message.model.clone().filter(|model| !model.is_empty()))
+            detail.messages.iter().rev().find_map(|message| {
+                let model = message.model.as_deref().filter(|model| !model.is_empty())?;
+                Some(crate::model_display::model_badge_label(
+                    model,
+                    message.model_provider.as_deref(),
+                ))
+            })
         });
         let usage = detail.as_ref().and_then(|detail| {
             detail.subtree_usage.clone().or_else(|| {
@@ -3642,16 +3644,23 @@ impl YesSessions {
                         view.child(div().min_w_0().truncate().child(directory))
                     })
                     .when_some(model, |view, model| {
+                        let tooltip = model.clone();
                         view.child(
                             div()
+                                .id(("session-model-badge", 0usize))
                                 .flex_none()
+                                .max_w(px(360.))
+                                .truncate()
                                 .rounded(px(4.))
                                 .bg(cx.theme().muted)
                                 .px(px(5.))
                                 .py(px(1.))
                                 .text_size(px(10.))
                                 .text_color(cx.theme().foreground.opacity(0.78))
-                                .child(model),
+                                .child(model)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tooltip.clone()).build(window, cx)
+                                }),
                         )
                     })
                     .when_some(usage, |view, usage| {

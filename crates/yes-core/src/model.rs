@@ -211,6 +211,9 @@ pub struct SessionMessage {
     pub metadata: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Provider that served `model`; only set when the source records it explicitly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_session: Option<LinkedSession>,
 }
@@ -236,6 +239,7 @@ impl SessionMessage {
             call_id: None,
             metadata: Map::new(),
             model: None,
+            model_provider: None,
             linked_session: None,
         }
     }
@@ -293,7 +297,29 @@ pub struct SessionStats {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppType, TokenUsage};
+    use super::{AppType, MessageType, SessionMessage, TokenUsage};
+
+    #[test]
+    fn session_message_model_provider_round_trips_and_defaults_to_none() {
+        let legacy: SessionMessage = serde_json::from_value(serde_json::json!({
+            "message_type": "assistant",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "content": "hi",
+            "model": "gpt-5"
+        }))
+        .unwrap();
+        assert_eq!(legacy.model.as_deref(), Some("gpt-5"));
+        assert!(legacy.model_provider.is_none());
+        let serialized = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized.get("model_provider").is_none());
+
+        let mut message = SessionMessage::text(MessageType::Assistant, "2026-01-01T00:00:00Z", "");
+        assert!(message.model_provider.is_none());
+        message.model_provider = Some("magpie".into());
+        let round_trip: SessionMessage =
+            serde_json::from_value(serde_json::to_value(&message).unwrap()).unwrap();
+        assert_eq!(round_trip.model_provider.as_deref(), Some("magpie"));
+    }
 
     #[test]
     fn usage_aggregate_preserves_unknowns_and_weights_cache_rate() {

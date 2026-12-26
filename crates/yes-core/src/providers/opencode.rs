@@ -167,17 +167,49 @@ impl OpenCodeProvider {
             .to_rfc3339()
     }
 
-    fn model_name(value: Option<&Value>) -> Option<String> {
+    fn provider_name(value: Option<&Value>) -> Option<String> {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|provider| !provider.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn model_pair(value: Option<&Value>) -> (Option<String>, Option<String>) {
+        let name = |model: &str| {
+            let model = model.trim();
+            (!model.is_empty()).then(|| model.to_owned())
+        };
         match value {
-            Some(Value::String(model)) => Some(model.clone()),
-            Some(Value::Object(model)) => model
-                .get("modelID")
-                .or_else(|| model.get("model"))
-                .or_else(|| model.get("id"))
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            _ => None,
+            Some(Value::String(model)) => (name(model), None),
+            Some(Value::Object(map)) => {
+                let model = map
+                    .get("modelID")
+                    .or_else(|| map.get("model"))
+                    .or_else(|| map.get("id"))
+                    .and_then(Value::as_str)
+                    .and_then(name);
+                let provider = model.as_ref().and_then(|_| {
+                    Self::provider_name(map.get("providerID").or_else(|| map.get("provider_id")))
+                });
+                (model, provider)
+            }
+            _ => (None, None),
         }
+    }
+
+    fn message_model(data: &Value) -> (Option<String>, Option<String>) {
+        let (model, mut provider) =
+            Self::model_pair(data.get("modelID").or_else(|| data.get("model")));
+        // Message rows may store modelID and providerID as sibling fields.
+        if model.is_some()
+            && provider.is_none()
+            && data.get("modelID").is_some_and(Value::is_string)
+        {
+            provider =
+                Self::provider_name(data.get("providerID").or_else(|| data.get("provider_id")));
+        }
+        (model, provider)
     }
 
     fn token_usage(data: &Value) -> Option<TokenUsage> {
@@ -219,7 +251,7 @@ impl OpenCodeProvider {
         data: &Value,
         parts: &[Value],
         timestamp: i64,
-        inherited_model: Option<String>,
+        inherited: Option<(String, Option<String>)>,
     ) -> Vec<SessionMessage> {
         let role = data
             .get("role")
@@ -228,8 +260,13 @@ impl OpenCodeProvider {
         let usage = (role == "assistant")
             .then(|| Self::token_usage(data))
             .flatten();
-        let model =
-            Self::model_name(data.get("modelID").or_else(|| data.get("model"))).or(inherited_model);
+        let (model, model_provider) = match Self::message_model(data) {
+            (Some(model), provider) => (Some(model), provider),
+            (None, _) => match inherited {
+                Some((model, provider)) => (Some(model), provider),
+                None => (None, None),
+            },
+        };
         let response_start = data
             .get("time")
             .and_then(|time| time.get("created"))
@@ -341,6 +378,7 @@ impl OpenCodeProvider {
                         }
                     }
                     message.model = model.clone();
+                    message.model_provider = model_provider.clone();
                     if index == 0 {
                         if let Some(start) = response_start {
                             message.metadata.insert(
@@ -375,6 +413,7 @@ impl OpenCodeProvider {
         );
         message.reasoning_content = (!reasoning.is_empty()).then(|| reasoning.join("\n\n"));
         message.model = model;
+        message.model_provider = model_provider;
         message.usage = usage;
         if role == "assistant" {
             if let Some(start) = response_start {
@@ -578,13 +617,15 @@ impl OpenCodeProvider {
             ))
         })?;
 
-        let mut current_model = None;
+        let mut current: Option<(String, Option<String>)> = None;
         let mut messages = Vec::new();
         for result in message_rows {
             let (message_id, timestamp, data_source) = result?;
             let data: Value = serde_json::from_str(&data_source).unwrap_or(Value::Null);
-            current_model = Self::model_name(data.get("modelID").or_else(|| data.get("model")))
-                .or(current_model);
+            let (model, provider) = Self::message_model(&data);
+            if let Some(model) = model {
+                current = Some((model, provider));
+            }
             let part_rows = parts_statement.query_map(params![session_id, message_id], |row| {
                 row.get::<_, String>(0)
             })?;
@@ -592,7 +633,7 @@ impl OpenCodeProvider {
                 .filter_map(Result::ok)
                 .filter_map(|source| serde_json::from_str(&source).ok())
                 .collect::<Vec<Value>>();
-            let mut parsed = Self::parse_message(&data, &parts, timestamp, current_model.clone());
+            let mut parsed = Self::parse_message(&data, &parts, timestamp, current.clone());
             for message in &mut parsed {
                 if message.message_type != MessageType::User {
                     message
@@ -631,11 +672,14 @@ impl OpenCodeProvider {
             ))
         })?;
         let mut messages = Vec::new();
-        let mut model = None;
+        let mut model: Option<(String, Option<String>)> = None;
         for row in rows {
             let (message_id, kind, timestamp, source) = row?;
             let mut data: Value = serde_json::from_str(&source)?;
-            model = Self::model_name(data.get("model")).or(model);
+            let (next_model, next_provider) = Self::model_pair(data.get("model"));
+            if let Some(next_model) = next_model {
+                model = Some((next_model, next_provider));
+            }
             if let Some(parts_statement) = parts_statement.as_mut() {
                 let has_inline_content = data
                     .get("content")
@@ -671,7 +715,7 @@ impl OpenCodeProvider {
         kind: &str,
         data: &Value,
         timestamp: i64,
-        model: Option<String>,
+        model: Option<(String, Option<String>)>,
     ) -> Vec<SessionMessage> {
         if matches!(kind, "synthetic" | "compaction") {
             let raw_content = data
@@ -1659,7 +1703,7 @@ mod tests {
                 {"type":"tool", "id":"two", "name":"read", "state":{"status":"error", "input":{}, "content":[{"type":"file", "mime":"image/png", "uri":"data:image/png;base64,aGVsbG8="}], "error":{"type":"Error", "message":"Cannot read"}}}
             ]}),
             2,
-            Some("model".into()),
+            Some(("model".into(), None)),
         );
         assert_eq!(messages.len(), 2);
         assert!(messages[0].attachments.is_empty());
@@ -1903,7 +1947,7 @@ mod tests {
                 json!({"type": "tool", "tool": "read", "callID": "two", "state": {"input": {"path": "b"}, "output": {"ok": true}}}),
             ],
             1,
-            Some("model".into()),
+            Some(("model".into(), None)),
         );
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].call_id.as_deref(), Some("one"));
@@ -1958,14 +2002,128 @@ mod tests {
     #[test]
     fn accepts_both_opencode_model_shapes() {
         assert_eq!(
-            OpenCodeProvider::model_name(Some(&json!("claude-4"))).as_deref(),
-            Some("claude-4")
+            OpenCodeProvider::model_pair(Some(&json!("claude-4"))),
+            (Some("claude-4".into()), None)
         );
         assert_eq!(
-            OpenCodeProvider::model_name(Some(&json!({"providerID":"x", "modelID":"gpt-5"})))
-                .as_deref(),
-            Some("gpt-5")
+            OpenCodeProvider::model_pair(Some(&json!({"providerID":"x", "modelID":"gpt-5"}))),
+            (Some("gpt-5".into()), Some("x".into()))
         );
+        assert_eq!(
+            OpenCodeProvider::model_pair(Some(&json!({"provider_id":"y", "id":"gpt-6"}))),
+            (Some("gpt-6".into()), Some("y".into()))
+        );
+        assert_eq!(
+            OpenCodeProvider::message_model(&json!({"model":{"providerID":"z","modelID":"gpt-7"}})),
+            (Some("gpt-7".into()), Some("z".into()))
+        );
+        assert_eq!(
+            OpenCodeProvider::message_model(&json!({"model":"gpt-8"})),
+            (Some("gpt-8".into()), None)
+        );
+        assert_eq!(
+            OpenCodeProvider::model_pair(Some(&json!({"providerID":"x","modelID":"  gpt-9  "}))),
+            (Some("gpt-9".into()), Some("x".into()))
+        );
+        assert_eq!(
+            OpenCodeProvider::model_pair(Some(&json!({"providerID":"x","modelID":"   "}))),
+            (None, None)
+        );
+        assert_eq!(
+            OpenCodeProvider::model_pair(Some(&json!("   "))),
+            (None, None)
+        );
+        assert_eq!(
+            OpenCodeProvider::message_model(&json!({"modelID":"   ","providerID":"x"})),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn legacy_messages_inherit_model_provider_and_reset_on_string_model() {
+        let path = std::env::temp_dir().join(format!(
+            "yes-opencode-v1-provider-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                r#"
+            CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER, parent_id TEXT);
+            CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+            CREATE TABLE part (session_id TEXT, message_id TEXT, time_created INTEGER, data TEXT);
+            INSERT INTO session VALUES ('ses', '/tmp', 'Provider', 1, 2, NULL, NULL);
+            INSERT INTO message VALUES
+                ('m1', 'ses', 1, '{"role":"assistant","modelID":"gpt-5","providerID":"x"}'),
+                ('m2', 'ses', 2, '{"role":"assistant"}'),
+                ('m3', 'ses', 3, '{"role":"assistant","model":{"providerID":"y","modelID":"gpt-6"}}'),
+                ('m4', 'ses', 4, '{"role":"assistant","modelID":"gpt-7"}'),
+                ('m5', 'ses', 5, '{"role":"assistant"}');
+        "#,
+            )
+            .unwrap();
+        drop(connection);
+        let provider = OpenCodeProvider::with_database_path(path.clone());
+        let messages = provider.session_detail("ses").unwrap().unwrap().messages;
+        let pairs = messages
+            .iter()
+            .map(|message| (message.model.as_deref(), message.model_provider.as_deref()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            pairs,
+            vec![
+                (Some("gpt-5"), Some("x")),
+                (Some("gpt-5"), Some("x")),
+                (Some("gpt-6"), Some("y")),
+                (Some("gpt-7"), None),
+                (Some("gpt-7"), None),
+            ]
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn v2_messages_inherit_model_provider_and_reset_when_missing() {
+        let path = std::env::temp_dir().join(format!(
+            "yes-opencode-v2-provider-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                r#"
+            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER, parent_id TEXT);
+            CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+            INSERT INTO session_v2 VALUES ('ses', '/tmp', 'Provider', 1, 2, NULL, NULL);
+            INSERT INTO session_message VALUES
+                ('u1', 'ses', 'user', 1, 1, '{"text":"hello"}'),
+                ('a1', 'ses', 'assistant', 2, 2, '{"model":{"id":"gpt-5","providerID":"x"},"content":[{"type":"text","text":"one"}]}'),
+                ('u2', 'ses', 'user', 3, 3, '{"text":"next"}'),
+                ('a2', 'ses', 'assistant', 4, 4, '{"model":{"id":"gpt-6"},"content":[{"type":"text","text":"two"}]}'),
+                ('u3', 'ses', 'user', 5, 5, '{"text":"after"}');
+        "#,
+            )
+            .unwrap();
+        drop(connection);
+        let provider = OpenCodeProvider::with_database_path(path.clone());
+        let messages = provider.session_detail("ses").unwrap().unwrap().messages;
+        let pairs = messages
+            .iter()
+            .map(|message| (message.model.as_deref(), message.model_provider.as_deref()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            pairs,
+            vec![
+                (None, None),
+                (Some("gpt-5"), Some("x")),
+                (Some("gpt-5"), Some("x")),
+                (Some("gpt-6"), None),
+                (Some("gpt-6"), None),
+            ]
+        );
+        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn file_parts_preserve_images_and_other_resources() {
