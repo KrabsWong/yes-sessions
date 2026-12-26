@@ -20,6 +20,7 @@ use yes_core::{AppType, Language, SessionDetail, SessionMessage};
 
 use crate::app::YesSessions;
 use crate::i18n::tr;
+use crate::model_display::model_badge_label;
 
 const INFO_WIDTH: f32 = 264.0;
 const TRACK_MIN_WIDTH: f32 = 200.0;
@@ -331,7 +332,7 @@ fn hover_row_background(cx: &App) -> Hsla {
 fn model_badge(model: String, cx: &App) -> Div {
     div()
         .flex_none()
-        .max_w(px(110.))
+        .max_w(px(220.))
         .truncate()
         .rounded(px(4.))
         .bg(cx.theme().muted)
@@ -359,7 +360,11 @@ fn with_step_tooltip(
             && step.children.is_empty())
         .then(|| tr(language, "timeline.missingChild").to_owned())
     });
-    let model = step.model.clone().filter(|model| !model.is_empty());
+    let model = step
+        .model
+        .as_deref()
+        .filter(|model| !model.is_empty())
+        .map(|model| model_badge_label(model, step.model_provider.as_deref()));
     let duration_row = format!("{}  {}", tr(language, "timeline.stepDuration"), duration);
     let token_row = usage.as_ref().map(|usage| {
         format!(
@@ -905,10 +910,12 @@ fn render_step_row(
                                 .child(heading.clone()),
                         )
                         .when_some(
-                            step.model
-                                .clone()
-                                .filter(|model| !model.is_empty())
-                                .filter(|_| step.kind == TimelineStepKind::Assistant),
+                            (step.kind == TimelineStepKind::Assistant)
+                                .then_some(step.model.as_deref().filter(|model| !model.is_empty()))
+                                .flatten()
+                                .map(|model| {
+                                    model_badge_label(model, step.model_provider.as_deref())
+                                }),
                             |view, model| view.child(model_badge(model, cx)),
                         )
                         .when(step.failed, |view| {
@@ -1677,7 +1684,11 @@ pub(crate) fn render_detail_panel(
         })
         .unwrap_or_else(|| "—".into());
     let duration_text = duration_label(step);
-    let header_model = step.model.clone().filter(|model| !model.is_empty());
+    let header_model = step
+        .model
+        .as_deref()
+        .filter(|model| !model.is_empty())
+        .map(|model| model_badge_label(model, step.model_provider.as_deref()));
     let previous_owner = owner.clone();
     let previous = Button::new("timeline-detail-previous")
         .debug_selector(|| "timeline-detail-previous".into())
@@ -1755,10 +1766,12 @@ pub(crate) fn render_detail_panel(
                                 .child(heading),
                         )
                         .when_some(header_model, |view, model| {
+                            let tooltip = model.clone();
                             view.child(
                                 div()
+                                    .id(("timeline-detail-model", 0usize))
                                     .flex_none()
-                                    .max_w(px(110.))
+                                    .max_w(px(260.))
                                     .truncate()
                                     .rounded(px(4.))
                                     .bg(cx.theme().muted)
@@ -1767,7 +1780,10 @@ pub(crate) fn render_detail_panel(
                                     .text_size(px(10.))
                                     .font_weight(FontWeight::NORMAL)
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(model),
+                                    .child(model)
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tooltip.clone()).build(window, cx)
+                                    }),
                             )
                         }),
                 )
@@ -1872,7 +1888,7 @@ pub(crate) fn render_detail_panel(
         metadata_rows.push(
             detail_row(
                 tr(language, "timeline.detailModel").to_owned(),
-                model.to_owned(),
+                model_badge_label(model, step.model_provider.as_deref()),
                 cx,
             )
             .into_any_element(),

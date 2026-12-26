@@ -11,7 +11,6 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     calendar::{Calendar, CalendarState, Date},
     chart::LineChart,
-    menu::{DropdownMenu as _, PopupMenuItem},
     plot::{
         AxisText, Grid, IntoPlot, Plot, PlotAxis, PlotHover, PlotLabel, axis_gutter,
         label::{TEXT_SIZE, Text, measure_text_width},
@@ -45,8 +44,6 @@ pub(crate) struct Dashboard {
     cache_save_failed: bool,
     dataset: UsageDataset,
     report: UsageReport,
-    projects: Vec<String>,
-    models: Vec<(AppType, String)>,
     filter: UsageFilter,
     dimension: UsageDimension,
     trend_kind: TrendChartKind,
@@ -1177,8 +1174,6 @@ impl Dashboard {
             cache_save_failed: false,
             dataset,
             report,
-            projects: Vec::new(),
-            models: Vec::new(),
             filter,
             dimension: UsageDimension::Tool,
             trend_kind: TrendChartKind::default(),
@@ -1221,22 +1216,18 @@ impl Dashboard {
                     .spawn(async move {
                         let cache = path.as_deref().and_then(UsageCache::load)?;
                         let dataset = cache.snapshot();
-                        let projects = dataset.projects();
-                        let models = dataset.models();
-                        Some((cache, dataset, projects, models))
+                        Some((cache, dataset))
                     })
                     .await;
-                let snapshot = restored.map(|(restored, dataset, projects, models)| {
+                let snapshot = restored.map(|(restored, dataset)| {
                     cache = restored;
-                    (dataset, projects, models)
+                    dataset
                 });
                 if this
                     .update(cx, |this, cx| {
                         this.cache_loaded = true;
-                        if let Some((dataset, projects, models)) = snapshot {
+                        if let Some(dataset) = snapshot {
                             this.dataset = dataset;
-                            this.projects = projects;
-                            this.models = models;
                             this.has_snapshot = true;
                             this.recompute(cx);
                         }
@@ -1249,19 +1240,15 @@ impl Dashboard {
             }
             let task = cx.background_executor().spawn(async move {
                 let dataset = cache.refresh(&registry);
-                let projects = dataset.projects();
-                let models = dataset.models();
                 let save_failed = cache_path
                     .as_deref()
                     .is_none_or(|path| cache.save(path).is_err());
-                (cache, dataset, projects, models, save_failed)
+                (cache, dataset, save_failed)
             });
-            let (cache, dataset, projects, models, save_failed) = task.await;
+            let (cache, dataset, save_failed) = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.cache = Some(cache);
                 this.dataset = dataset;
-                this.projects = projects;
-                this.models = models;
                 this.loading = false;
                 this.has_snapshot = true;
                 this.cache_save_failed = save_failed;
@@ -1306,131 +1293,111 @@ impl Dashboard {
         self.recompute(cx);
     }
 
-    fn set_tool_filter(&mut self, app: Option<AppType>) {
-        if self.filter.app_type != app {
-            self.filter.model = None;
-        }
-        self.filter.app_type = app;
+    fn has_active_filters(&self) -> bool {
+        self.active_filter_count() > 0
     }
 
-    fn set_model_filter(&mut self, model: Option<String>, app: Option<AppType>) {
-        if model.is_some() {
-            self.filter.app_type = app;
-        }
-        self.filter.model = model;
+    fn active_filter_count(&self) -> usize {
+        [
+            self.filter.app_type.is_some(),
+            self.filter.project.is_some(),
+            self.filter.model.is_some(),
+        ]
+        .into_iter()
+        .filter(|active| *active)
+        .count()
     }
 
-    fn model_label(&self, model: &str, app: Option<AppType>) -> String {
-        let model = if model.is_empty() {
-            tr(self.language, "dashboard.unknown")
+    fn clear_filters(&mut self, cx: &mut Context<Self>) {
+        self.filter.app_type = None;
+        self.filter.project = None;
+        self.filter.model = None;
+        self.recompute(cx);
+    }
+
+    fn clear_filter_dimension(&mut self, dimension: UsageDimension, cx: &mut Context<Self>) {
+        match dimension {
+            UsageDimension::Tool => self.filter.app_type = None,
+            UsageDimension::Project => self.filter.project = None,
+            UsageDimension::Model => self.filter.model = None,
+            UsageDimension::Session | UsageDimension::Kind => return,
+        }
+        self.recompute(cx);
+    }
+
+    fn toggle_tool_filter(&mut self, app: AppType, cx: &mut Context<Self>) {
+        if self.filter.app_type == Some(app) {
+            self.filter.app_type = None;
         } else {
-            model
-        };
-        let agent = app
-            .map(|app| app.display_name())
-            .unwrap_or_else(|| tr(self.language, "dashboard.tools"));
-        format!("{model} · {agent}")
+            self.filter.app_type = Some(app);
+        }
+        self.recompute(cx);
     }
 
-    fn filter_menu(&self, dimension: UsageDimension, cx: &mut Context<Self>) -> impl IntoElement {
-        let (id, title, selected, options) = match dimension {
-            UsageDimension::Tool => (
-                "dashboard-tool",
-                "dashboard.tools",
-                self.filter
-                    .app_type
-                    .map(|app| app.display_name().to_owned()),
-                AppType::ALL
-                    .iter()
-                    .map(|app| (app.as_str().to_owned(), app.display_name().to_owned(), None))
-                    .collect::<Vec<_>>(),
-            ),
-            UsageDimension::Project => (
-                "dashboard-project",
-                "dashboard.projects",
-                self.filter.project.clone(),
-                self.projects
-                    .iter()
-                    .cloned()
-                    .map(|value| (value.clone(), value, None))
-                    .collect(),
-            ),
-            _ => (
-                "dashboard-model",
-                "dashboard.models",
-                self.filter
-                    .model
-                    .as_deref()
-                    .map(|model| self.model_label(model, self.filter.app_type)),
-                self.models
-                    .iter()
-                    .map(|(app, model)| {
-                        (
-                            model.clone(),
-                            self.model_label(model, Some(*app)),
-                            Some(*app),
-                        )
-                    })
-                    .collect(),
-            ),
-        };
+    fn toggle_project_filter(&mut self, project: &str, cx: &mut Context<Self>) {
+        if self.filter.project.as_deref() == Some(project) {
+            self.filter.project = None;
+        } else {
+            self.filter.project = Some(project.to_owned());
+        }
+        self.recompute(cx);
+    }
+
+    fn toggle_model_filter(&mut self, model: &str, cx: &mut Context<Self>) {
+        if self.filter.model.as_deref() == Some(model) {
+            self.filter.model = None;
+        } else {
+            self.filter.model = Some(model.to_owned());
+        }
+        self.recompute(cx);
+    }
+
+    fn filter_value_label(&self, value: &str) -> String {
+        if value.is_empty() {
+            tr(self.language, "dashboard.unknown").to_owned()
+        } else {
+            value.to_owned()
+        }
+    }
+
+    fn filter_dimension_text(&self, dimension: UsageDimension) -> Option<String> {
         let lang = self.language;
-        let label = selected
-            .map(|s| {
-                if s.is_empty() {
-                    tr(lang, "dashboard.unknown").to_owned()
-                } else {
-                    s
-                }
-            })
-            .unwrap_or_else(|| tr(lang, title).to_owned());
-        let owner = cx.weak_entity();
-        Button::new(id)
-            .outline()
-            .small()
-            .max_w(px(260.))
-            .tooltip(label.clone())
-            .label(label)
-            .dropdown_caret(true)
-            .dropdown_menu(move |menu, _, _| {
-                std::iter::once((None, tr(lang, title).to_owned(), None))
-                    .chain(options.iter().map(|(key, label, app)| {
-                        (
-                            Some(key.clone()),
-                            if label.is_empty() {
-                                tr(lang, "dashboard.unknown").into()
-                            } else {
-                                label.clone()
-                            },
-                            *app,
-                        )
-                    }))
-                    .fold(
-                        menu.scrollable(true).max_h(px(360.)),
-                        |menu, (key, label, app)| {
-                            let owner = owner.clone();
-                            menu.item(
-                                PopupMenuItem::element(move |_, _| {
-                                    div().max_w(px(500.)).overflow_hidden().child(label.clone())
-                                })
-                                .on_click(move |_, _, cx| {
-                                    let _ = owner.update(cx, |this, cx| {
-                                        match dimension {
-                                            UsageDimension::Tool => this.set_tool_filter(
-                                                key.as_deref().and_then(|key| key.parse().ok()),
-                                            ),
-                                            UsageDimension::Project => {
-                                                this.filter.project = key.clone()
-                                            }
-                                            _ => this.set_model_filter(key.clone(), app),
-                                        }
-                                        this.recompute(cx);
-                                    });
-                                }),
-                            )
-                        },
-                    )
-            })
+        match dimension {
+            UsageDimension::Tool => self.filter.app_type.map(|app| {
+                format!(
+                    "{} · {}",
+                    tr(lang, "dashboard.filterTool"),
+                    app.display_name()
+                )
+            }),
+            UsageDimension::Project => self.filter.project.as_deref().map(|project| {
+                format!(
+                    "{} · {}",
+                    tr(lang, "dashboard.filterProject"),
+                    self.filter_value_label(project)
+                )
+            }),
+            UsageDimension::Model => self.filter.model.as_deref().map(|model| {
+                format!(
+                    "{} · {}",
+                    tr(lang, "dashboard.filterModel"),
+                    self.filter_value_label(model)
+                )
+            }),
+            UsageDimension::Session | UsageDimension::Kind => None,
+        }
+    }
+
+    fn active_scope_summary(&self) -> String {
+        [
+            UsageDimension::Tool,
+            UsageDimension::Project,
+            UsageDimension::Model,
+        ]
+        .into_iter()
+        .filter_map(|dimension| self.filter_dimension_text(dimension))
+        .collect::<Vec<_>>()
+        .join(" / ")
     }
 
     fn metric(&self, label: &'static str, value: String, cx: &App) -> impl IntoElement {
@@ -1665,31 +1632,14 @@ impl Render for Dashboard {
                         cx.notify();
                     })),
             );
-        let filters = div()
-            .h_flex()
-            .flex_wrap()
-            .gap_2()
-            .child(self.filter_menu(UsageDimension::Tool, cx))
-            .child(self.filter_menu(UsageDimension::Project, cx))
-            .child(self.filter_menu(UsageDimension::Model, cx))
-            .child(
-                Button::new("dashboard-clear")
-                    .small()
-                    .ghost()
-                    .label(tr(lang, "dashboard.clear"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.filter.app_type = None;
-                        this.filter.project = None;
-                        this.filter.model = None;
-                        this.recompute(cx);
-                    })),
-            );
+        let active_filter_count = self.active_filter_count();
         let metrics = div()
             .h_flex()
             .flex_wrap()
             .gap_4()
-            .py_4()
-            .border_y_1()
+            .pt_4()
+            .pb_4()
+            .border_b_1()
             .border_color(cx.theme().border)
             .child(self.metric(
                 "usage.total",
@@ -1728,12 +1678,17 @@ impl Render for Dashboard {
             (UsageDimension::Session, "dashboard.sessions"),
             (UsageDimension::Kind, "dashboard.agents"),
         ];
-        let tabs =
-            div()
-                .h_flex()
-                .flex_wrap()
-                .gap_2()
-                .children(
+        let tabs = div()
+            .v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(lang, "dashboard.groupBy")),
+            )
+            .child(
+                div().h_flex().flex_wrap().gap_2().children(
                     dimensions
                         .into_iter()
                         .enumerate()
@@ -1751,10 +1706,72 @@ impl Render for Dashboard {
                                     this.recompute(cx);
                                 }))
                         }),
-                );
+                ),
+            );
+        let inline_filters = self.has_active_filters().then(|| {
+            let chips = [
+                UsageDimension::Tool,
+                UsageDimension::Project,
+                UsageDimension::Model,
+            ]
+            .into_iter()
+            .filter_map(|dimension| {
+                let text = self.filter_dimension_text(dimension)?;
+                let selector = match dimension {
+                    UsageDimension::Tool => "dashboard-chip-tool",
+                    UsageDimension::Project => "dashboard-chip-project",
+                    _ => "dashboard-chip-model",
+                };
+                Some(
+                    div()
+                        .id(selector)
+                        .debug_selector(move || selector.into())
+                        .cursor_pointer()
+                        .px_2()
+                        .py_1()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(cx.theme().primary.opacity(0.3))
+                        .bg(cx.theme().primary.opacity(0.10))
+                        .text_xs()
+                        .text_color(cx.theme().primary)
+                        .hover(|style| style.bg(cx.theme().primary.opacity(0.20)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.clear_filter_dimension(dimension, cx);
+                        }))
+                        .child(format!("{text} ×")),
+                )
+            });
+            div()
+                .h_flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(lang, "dashboard.activeFilters")),
+                )
+                .children(chips)
+                .child(
+                    Button::new("dashboard-clear-inline")
+                        .debug_selector(|| "dashboard-clear-inline".into())
+                        .small()
+                        .ghost()
+                        .label(format!(
+                            "{} ({})",
+                            tr(lang, "dashboard.clear"),
+                            active_filter_count
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| this.clear_filters(cx))),
+                )
+        });
         let table_header = div()
             .h_flex()
             .gap_4()
+            .pl_2()
             .py_2()
             .border_b_1()
             .border_color(cx.theme().border)
@@ -1796,6 +1813,25 @@ impl Render for Dashboard {
                 let session_id = group.session_id.clone();
                 let key = group.key.clone();
                 let dimension = self.dimension;
+                let selected = match dimension {
+                    UsageDimension::Tool => self
+                        .filter
+                        .app_type
+                        .is_some_and(|app| app.as_str() == group.key),
+                    UsageDimension::Project => {
+                        self.filter.project.as_deref() == Some(group.key.as_str())
+                    }
+                    UsageDimension::Model => {
+                        self.filter.model.as_deref() == Some(group.key.as_str())
+                    }
+                    UsageDimension::Session | UsageDimension::Kind => false,
+                };
+                let interactive = dimension != UsageDimension::Kind;
+                let label = if selected {
+                    format!("✓ {label}")
+                } else {
+                    label
+                };
                 let values: &UsageTotals = &group.totals;
                 let share = values.total_tokens as f64 / totals.total_tokens.max(1) as f64;
                 let percent_label = if values.total_records > 0 && totals.total_tokens > 0 {
@@ -1804,11 +1840,47 @@ impl Render for Dashboard {
                     "···".into()
                 };
                 div()
+                    .id(("dashboard-row", index))
+                    .debug_selector(move || format!("dashboard-row-{index}").into())
+                    .relative()
                     .h_flex()
                     .gap_4()
+                    .pl_2()
                     .py_2()
                     .border_b_1()
                     .border_color(cx.theme().border.opacity(0.5))
+                    .when(selected, |view| {
+                        view.bg(cx.theme().primary.opacity(0.10)).child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(2.))
+                                .bg(cx.theme().primary),
+                        )
+                    })
+                    .when(interactive && !selected, |view| {
+                        view.hover(|style| style.bg(cx.theme().muted.opacity(0.35)))
+                    })
+                    .when(interactive, |view| {
+                        view.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| match dimension {
+                                UsageDimension::Session => {
+                                    if let (Some(app), Some(id)) = (app_type, session_id.clone()) {
+                                        cx.emit(DashboardEvent::OpenSession(app, id));
+                                    }
+                                }
+                                UsageDimension::Tool => {
+                                    if let Ok(app) = key.parse() {
+                                        this.toggle_tool_filter(app, cx);
+                                    }
+                                }
+                                UsageDimension::Project => this.toggle_project_filter(&key, cx),
+                                UsageDimension::Model => this.toggle_model_filter(&key, cx),
+                                UsageDimension::Kind => {}
+                            }))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -1826,44 +1898,13 @@ impl Render for Dashboard {
                                     .overflow_hidden()
                                     .child(
                                         div()
-                                            .id(("dashboard-row", index))
-                                            .debug_selector(move || {
-                                                format!("dashboard-row-{index}").into()
-                                            })
                                             .min_w_0()
                                             .max_w(px(140.))
                                             .overflow_hidden()
                                             .text_ellipsis()
-                                            .when(dimension != UsageDimension::Kind, |view| {
-                                                view.cursor_pointer()
-                                                    .hover(|style| style.underline())
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        match dimension {
-                                                            UsageDimension::Session => {
-                                                                if let (Some(app), Some(id)) =
-                                                                    (app_type, session_id.clone())
-                                                                {
-                                                                    cx.emit(
-                                                                        DashboardEvent::OpenSession(
-                                                                            app, id,
-                                                                        ),
-                                                                    );
-                                                                }
-                                                            }
-                                                            UsageDimension::Tool => this
-                                                                .set_tool_filter(key.parse().ok()),
-                                                            UsageDimension::Project => {
-                                                                this.filter.project =
-                                                                    Some(key.clone())
-                                                            }
-                                                            UsageDimension::Model => {
-                                                                this.filter.model =
-                                                                    Some(key.clone())
-                                                            }
-                                                            UsageDimension::Kind => {}
-                                                        }
-                                                        this.recompute(cx);
-                                                    }))
+                                            .when(selected, |view| {
+                                                view.text_color(cx.theme().primary)
+                                                    .font_weight(FontWeight::SEMIBOLD)
                                             })
                                             .child(label),
                                     ),
@@ -1915,13 +1956,28 @@ impl Render for Dashboard {
                     )
             })
             .collect::<Vec<_>>();
-        let content = div()
-            .w_full()
+        let trend_hint = if self.has_active_filters() {
+            format!(
+                "{} · {}: {}",
+                tr(lang, "dashboard.trendHint"),
+                tr(lang, "dashboard.activeFilters"),
+                self.active_scope_summary()
+            )
+        } else {
+            tr(lang, "dashboard.trendHint").to_owned()
+        };
+        let fixed = div()
+            .id("dashboard-chrome")
             .flex_none()
-            .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+            .w_full()
+            .max_h(relative(0.55))
+            .overflow_y_scroll()
             .v_flex()
-            .gap_4()
+            .gap_3()
             .p_4()
+            .pb_3()
+            .border_b_1()
+            .border_color(cx.theme().border)
             .child(header)
             .child(periods)
             .when(self.custom_open, |view| {
@@ -1942,14 +1998,21 @@ impl Render for Dashboard {
                     }),
                 ))
             })
-            .child(filters)
             .when(invalid_range, |view| {
                 view.child(
                     div()
                         .text_color(cx.theme().danger)
                         .child(tr(lang, "timeRange.invalidOrder")),
                 )
-            })
+            });
+        let body = div()
+            .w_full()
+            .flex_none()
+            .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+            .v_flex()
+            .gap_4()
+            .px_4()
+            .pb_4()
             .child(metrics)
             .when(self.has_snapshot && self.loading, |view| {
                 view.child(
@@ -2016,7 +2079,7 @@ impl Render for Dashboard {
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(tr(lang, "dashboard.trendHint")),
+                                    .child(trend_hint),
                             ),
                     )
                     .child(
@@ -2117,12 +2180,31 @@ impl Render for Dashboard {
             )
             .child(self.trend(cx))
             .child(tabs)
+            .children(inline_filters)
             .when(self.report.groups.is_empty() && !self.loading, |view| {
                 view.child(
                     div()
+                        .h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
                         .py_4()
                         .text_color(cx.theme().muted_foreground)
-                        .child(tr(lang, "dashboard.empty")),
+                        .child(tr(lang, "dashboard.empty"))
+                        .when(active_filter_count > 0, |view| {
+                            view.child(
+                                Button::new("dashboard-clear-empty")
+                                    .debug_selector(|| "dashboard-clear-empty".into())
+                                    .small()
+                                    .ghost()
+                                    .label(format!(
+                                        "{} ({})",
+                                        tr(lang, "dashboard.clear"),
+                                        active_filter_count
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| this.clear_filters(cx))),
+                            )
+                        }),
                 )
             })
             .child(
@@ -2145,14 +2227,22 @@ impl Render for Dashboard {
                         })),
                 )
             });
+        let scroll = div()
+            .id("dashboard-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(body);
         div()
             .id("usage-dashboard")
             .debug_selector(|| "usage-dashboard".into())
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .overflow_y_scroll()
-            .child(content)
+            .v_flex()
+            .overflow_hidden()
+            .child(fixed)
+            .child(scroll)
     }
 }
 
@@ -2481,8 +2571,32 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    fn usage_record(
+        app_type: AppType,
+        project: Option<&str>,
+        model: Option<&str>,
+        session_id: &str,
+        total: u64,
+    ) -> UsageRecord {
+        UsageRecord {
+            date: Some(Local::now().date_naive()),
+            app_type,
+            project: project.map(str::to_owned),
+            model: model.map(str::to_owned),
+            session_id: session_id.into(),
+            session_title: session_id.into(),
+            kind: SessionKind::Main,
+            usage: Some(TokenUsage {
+                input_tokens: Some(total - 25),
+                output_tokens: Some(25),
+                total_tokens: Some(total),
+                cache_read_tokens: Some(50),
+            }),
+        }
+    }
+
     #[gpui_kit::test]
-    fn model_selection_tracks_its_agent_and_tool_changes_clear_it(cx: &mut TestAppContext) {
+    fn filters_are_independent_and_clear_preserves_date_range(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let window = cx.open_window(size(px(1000.), px(900.)), |window, cx| {
             Dashboard::new(
@@ -2493,28 +2607,265 @@ mod tests {
             )
         });
         let dashboard = window.root(cx).unwrap();
-        dashboard.update(cx, |dashboard, _| {
-            dashboard.filter.project = Some("/work/project".into());
-            dashboard.set_model_filter(Some("shared-model".into()), Some(AppType::Codex));
-            assert_eq!(dashboard.filter.app_type, Some(AppType::Codex));
-            assert_eq!(
-                dashboard.model_label("shared-model", dashboard.filter.app_type),
-                "shared-model · Codex CLI"
-            );
-            dashboard.set_model_filter(Some("shared-model".into()), Some(AppType::Claude));
-            assert_eq!(dashboard.filter.app_type, Some(AppType::Claude));
-            dashboard.set_model_filter(None, None);
-            assert_eq!(dashboard.filter.app_type, Some(AppType::Claude));
-            dashboard.set_model_filter(Some("shared-model".into()), Some(AppType::Codex));
-            dashboard.set_tool_filter(Some(AppType::Codex));
+        dashboard.update(cx, |dashboard, cx| {
+            let date = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+            dashboard.filter.from = Some(date);
+            dashboard.filter.until = Some(date);
+            dashboard.toggle_project_filter("/work/project", cx);
+            dashboard.toggle_model_filter("shared-model", cx);
+            assert_eq!(dashboard.filter.app_type, None);
             assert_eq!(dashboard.filter.model.as_deref(), Some("shared-model"));
-            dashboard.set_tool_filter(Some(AppType::Claude));
-            assert!(dashboard.filter.model.is_none());
+            dashboard.toggle_tool_filter(AppType::Codex, cx);
             assert_eq!(dashboard.filter.project.as_deref(), Some("/work/project"));
+            assert_eq!(dashboard.filter.model.as_deref(), Some("shared-model"));
+            dashboard.toggle_tool_filter(AppType::Claude, cx);
+            assert_eq!(dashboard.filter.app_type, Some(AppType::Claude));
+            assert_eq!(dashboard.filter.project.as_deref(), Some("/work/project"));
+            assert_eq!(dashboard.filter.model.as_deref(), Some("shared-model"));
+            assert_eq!(dashboard.active_filter_count(), 3);
+            assert!(dashboard.has_active_filters());
+            dashboard.clear_filter_dimension(UsageDimension::Model, cx);
+            assert_eq!(dashboard.filter.model, None);
+            assert_eq!(dashboard.filter.app_type, Some(AppType::Claude));
+            assert_eq!(dashboard.active_filter_count(), 2);
+            dashboard.toggle_tool_filter(AppType::Claude, cx);
+            assert_eq!(dashboard.filter.app_type, None);
+            dashboard.toggle_tool_filter(AppType::Claude, cx);
+            dashboard.clear_filters(cx);
+            assert_eq!(dashboard.active_filter_count(), 0);
+            assert!(!dashboard.has_active_filters());
+            assert_eq!(dashboard.filter.app_type, None);
+            assert_eq!(dashboard.filter.project, None);
+            assert_eq!(dashboard.filter.model, None);
+            assert_eq!(dashboard.filter.from, Some(date));
+            assert_eq!(dashboard.filter.until, Some(date));
+            assert_eq!(dashboard.filter_value_label("shared-model"), "shared-model");
+            assert_eq!(dashboard.filter_value_label(""), "Unknown");
+            dashboard.set_language(Language::Zh, cx);
+            assert_eq!(dashboard.filter_value_label(""), "未知");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn toggles_and_dimension_clear_filter_unknown_values(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(1000.), px(900.)), |window, cx| {
+            Dashboard::new(
+                Arc::new(ProviderRegistry::default()),
+                Language::En,
+                window,
+                cx,
+            )
+        });
+        let dashboard = window.root(cx).unwrap();
+        dashboard.update(cx, |dashboard, cx| {
+            dashboard.dataset.records = vec![
+                usage_record(
+                    AppType::Codex,
+                    Some("/work/a"),
+                    Some("model-a"),
+                    "session-a",
+                    125,
+                ),
+                usage_record(AppType::Claude, None, None, "session-b", 375),
+            ];
+            dashboard.recompute(cx);
+            assert_eq!(dashboard.report.groups.len(), 2);
+            dashboard.toggle_tool_filter(AppType::Codex, cx);
+            assert_eq!(dashboard.filter.app_type, Some(AppType::Codex));
+            assert_eq!(dashboard.report.groups.len(), 1);
+            assert_eq!(dashboard.report.groups[0].key, "codex");
+            dashboard.toggle_tool_filter(AppType::Codex, cx);
+            assert_eq!(dashboard.filter.app_type, None);
+            assert_eq!(dashboard.report.groups.len(), 2);
+            dashboard.toggle_project_filter("", cx);
+            assert_eq!(dashboard.filter.project.as_deref(), Some(""));
+            dashboard.toggle_model_filter("", cx);
+            assert_eq!(dashboard.filter.model.as_deref(), Some(""));
+            assert_eq!(dashboard.active_filter_count(), 2);
             assert_eq!(
-                dashboard.model_label("", Some(AppType::Codex)),
-                "Unknown · Codex CLI"
+                dashboard.active_scope_summary(),
+                "Project · Unknown / Model · Unknown"
             );
+            dashboard.clear_filter_dimension(UsageDimension::Project, cx);
+            assert_eq!(dashboard.filter.project, None);
+            assert_eq!(dashboard.filter.model.as_deref(), Some(""));
+            assert_eq!(dashboard.active_filter_count(), 1);
+            dashboard.clear_filter_dimension(UsageDimension::Session, cx);
+            assert_eq!(dashboard.filter.model.as_deref(), Some(""));
+            dashboard.toggle_model_filter("", cx);
+            assert_eq!(dashboard.filter.model, None);
+            dashboard.toggle_project_filter("/work/a", cx);
+            assert_eq!(dashboard.filter.project.as_deref(), Some("/work/a"));
+            dashboard.toggle_project_filter("/work/a", cx);
+            assert_eq!(dashboard.filter.project, None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dashboard_row_click_toggles_and_inline_filters_clear(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(1000.), px(900.)), |window, cx| {
+            Dashboard::new(
+                Arc::new(ProviderRegistry::default()),
+                Language::En,
+                window,
+                cx,
+            )
+        });
+        let dashboard = window.root(cx).unwrap();
+        dashboard.update(cx, |dashboard, cx| {
+            dashboard.dataset.records = vec![
+                usage_record(
+                    AppType::Codex,
+                    Some("/work/dashboard"),
+                    Some("test-model"),
+                    "new",
+                    375,
+                ),
+                usage_record(
+                    AppType::Claude,
+                    Some("/work/other"),
+                    Some("other-model"),
+                    "old",
+                    125,
+                ),
+            ];
+            dashboard.recompute(cx);
+        });
+        cx.run_until_parked();
+        let mut visual = VisualTestContext::from_window(*window, cx);
+        assert!(visual.debug_bounds("dashboard-chip-tool").is_none());
+        assert!(visual.debug_bounds("dashboard-clear-inline").is_none());
+        assert!(visual.debug_bounds("dashboard-tool").is_none());
+        assert!(visual.debug_bounds("dashboard-project").is_none());
+        assert!(visual.debug_bounds("dashboard-model").is_none());
+        assert!(visual.debug_bounds("dashboard-clear").is_none());
+        let row = visual.debug_bounds("dashboard-row-0").unwrap().center();
+        visual.simulate_click(row, Default::default());
+        cx.run_until_parked();
+        dashboard.read_with(cx, |dashboard, _| {
+            assert_eq!(dashboard.filter.app_type, Some(AppType::Codex));
+            assert_eq!(dashboard.report.groups.len(), 1);
+        });
+        assert!(visual.debug_bounds("dashboard-chip-tool").is_some());
+        assert!(visual.debug_bounds("dashboard-clear-inline").is_some());
+        let row = visual.debug_bounds("dashboard-row-0").unwrap().center();
+        visual.simulate_click(row, Default::default());
+        cx.run_until_parked();
+        dashboard.read_with(cx, |dashboard, _| {
+            assert_eq!(dashboard.filter.app_type, None);
+            assert_eq!(dashboard.report.groups.len(), 2);
+        });
+        dashboard.update(cx, |dashboard, cx| {
+            dashboard.toggle_tool_filter(AppType::Codex, cx);
+            dashboard.toggle_project_filter("/work/dashboard", cx);
+            dashboard.toggle_model_filter("test-model", cx);
+        });
+        cx.run_until_parked();
+        dashboard.read_with(cx, |dashboard, _| {
+            assert_eq!(dashboard.active_filter_count(), 3)
+        });
+        let chip = visual
+            .debug_bounds("dashboard-chip-project")
+            .unwrap()
+            .center();
+        visual.simulate_click(chip, Default::default());
+        cx.run_until_parked();
+        dashboard.read_with(cx, |dashboard, _| {
+            assert_eq!(dashboard.filter.project, None);
+            assert_eq!(dashboard.filter.app_type, Some(AppType::Codex));
+            assert_eq!(dashboard.filter.model.as_deref(), Some("test-model"));
+            assert_eq!(dashboard.active_filter_count(), 2);
+        });
+        let clear = visual
+            .debug_bounds("dashboard-clear-inline")
+            .unwrap()
+            .center();
+        visual.simulate_click(clear, Default::default());
+        cx.run_until_parked();
+        dashboard.read_with(cx, |dashboard, _| {
+            assert_eq!(dashboard.active_filter_count(), 0);
+            assert!(!dashboard.has_active_filters());
+        });
+        dashboard.update(cx, |dashboard, cx| {
+            dashboard.toggle_tool_filter(AppType::Codex, cx);
+            dashboard.toggle_model_filter("test-model", cx);
+        });
+        cx.run_until_parked();
+        let chip_tool = visual.debug_bounds("dashboard-chip-tool").unwrap().center();
+        visual.simulate_click(chip_tool, Default::default());
+        cx.run_until_parked();
+        dashboard.read_with(cx, |dashboard, _| {
+            assert_eq!(dashboard.filter.app_type, None);
+            assert_eq!(dashboard.filter.model.as_deref(), Some("test-model"));
+            assert_eq!(dashboard.active_filter_count(), 1);
+        });
+        let clear = visual
+            .debug_bounds("dashboard-clear-inline")
+            .unwrap()
+            .center();
+        visual.simulate_click(clear, Default::default());
+        cx.run_until_parked();
+        dashboard.read_with(cx, |dashboard, _| {
+            assert_eq!(dashboard.active_filter_count(), 0)
+        });
+        for (tab_selector, expected_dimension, expected_filter) in [
+            (
+                "dashboard-dimension-1",
+                UsageDimension::Project,
+                "/work/dashboard",
+            ),
+            ("dashboard-dimension-2", UsageDimension::Model, "test-model"),
+        ] {
+            let tab = visual.debug_bounds(tab_selector).unwrap().center();
+            visual.simulate_click(tab, Default::default());
+            cx.run_until_parked();
+            dashboard.read_with(cx, |dashboard, _| {
+                assert_eq!(dashboard.dimension, expected_dimension);
+                assert_eq!(dashboard.report.groups.len(), 2);
+            });
+            let row = visual.debug_bounds("dashboard-row-0").unwrap().center();
+            visual.simulate_click(row, Default::default());
+            cx.run_until_parked();
+            dashboard.read_with(cx, |dashboard, _| {
+                assert_eq!(dashboard.active_filter_count(), 1);
+                assert_eq!(dashboard.report.groups.len(), 1);
+                match expected_dimension {
+                    UsageDimension::Project => {
+                        assert_eq!(dashboard.filter.project.as_deref(), Some(expected_filter))
+                    }
+                    UsageDimension::Model => {
+                        assert_eq!(dashboard.filter.model.as_deref(), Some(expected_filter))
+                    }
+                    _ => unreachable!(),
+                }
+            });
+            let row = visual.debug_bounds("dashboard-row-0").unwrap().center();
+            visual.simulate_click(row, Default::default());
+            cx.run_until_parked();
+            dashboard.read_with(cx, |dashboard, _| {
+                assert_eq!(dashboard.active_filter_count(), 0);
+                assert_eq!(dashboard.report.groups.len(), 2);
+            });
+        }
+        dashboard.update(cx, |dashboard, cx| {
+            dashboard.toggle_project_filter("/missing", cx);
+        });
+        cx.run_until_parked();
+        dashboard.read_with(cx, |dashboard, _| {
+            assert_eq!(dashboard.active_filter_count(), 1);
+            assert!(dashboard.report.groups.is_empty());
+        });
+        let clear_empty = visual
+            .debug_bounds("dashboard-clear-empty")
+            .unwrap()
+            .center();
+        visual.simulate_click(clear_empty, Default::default());
+        cx.run_until_parked();
+        dashboard.read_with(cx, |dashboard, _| {
+            assert_eq!(dashboard.active_filter_count(), 0);
+            assert_eq!(dashboard.report.groups.len(), 2);
         });
     }
 

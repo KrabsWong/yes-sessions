@@ -34,6 +34,7 @@ pub struct TimelineStep {
     pub title: Option<String>,
     pub summary: Option<String>,
     pub model: Option<String>,
+    pub model_provider: Option<String>,
     pub start_ms: Option<i64>,
     pub end_ms: Option<i64>,
     pub duration_ms: Option<u64>,
@@ -58,6 +59,7 @@ impl TimelineStep {
             title: self.title.clone(),
             summary: self.summary.clone(),
             model: self.model.clone(),
+            model_provider: self.model_provider.clone(),
             start_ms: self.start_ms,
             end_ms: self.end_ms,
             duration_ms: self.duration_ms,
@@ -211,6 +213,20 @@ fn non_zero(value: i64) -> Option<i64> {
     (value > 0).then_some(value)
 }
 
+fn model_and_provider(
+    model: Option<&str>,
+    provider: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let Some(model) = model.filter(|model| !model.trim().is_empty()) else {
+        return (None, None);
+    };
+    let provider = provider
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+        .map(str::to_owned);
+    (Some(model.to_owned()), provider)
+}
+
 fn build_steps<'a>(
     detail: &'a SessionDetail,
     by_id: &HashMap<String, &'a SessionDetail>,
@@ -228,12 +244,15 @@ fn build_steps<'a>(
             MessageType::User => {
                 assistant_response = None;
                 let timestamp = message_time_ms(message);
+                let (model, model_provider) =
+                    model_and_provider(message.model.as_deref(), message.model_provider.as_deref());
                 let step = TimelineStep {
                     kind: TimelineStepKind::User,
                     session_id: detail.session.id.clone(),
                     title: None,
                     summary: message_preview(message),
-                    model: message.model.clone().filter(|model| !model.is_empty()),
+                    model,
+                    model_provider,
                     start_ms: timestamp,
                     end_ms: timestamp,
                     duration_ms: timestamp.map(|_| 0),
@@ -263,12 +282,17 @@ fn build_steps<'a>(
                     cursor_ms = max_time(cursor_ms, step.end_ms.or(step.start_ms));
                     steps.push(step);
                 } else {
+                    let (model, model_provider) = model_and_provider(
+                        message.model.as_deref(),
+                        message.model_provider.as_deref(),
+                    );
                     let step = TimelineStep {
                         kind: TimelineStepKind::System,
                         session_id: detail.session.id.clone(),
                         title: system_title(message),
                         summary: message_preview(message),
-                        model: message.model.clone().filter(|model| !model.is_empty()),
+                        model,
+                        model_provider,
                         start_ms: timestamp,
                         end_ms: timestamp,
                         duration_ms: timestamp.map(|_| 0),
@@ -318,12 +342,17 @@ fn build_steps<'a>(
                         .filter(|start| *start >= response_start)
                         .or(response_end)
                         .or_else(|| result.and_then(message_time_ms));
+                    let (model, model_provider) = model_and_provider(
+                        message.model.as_deref(),
+                        message.model_provider.as_deref(),
+                    );
                     let step = TimelineStep {
                         kind: TimelineStepKind::Assistant,
                         session_id: detail.session.id.clone(),
                         title: None,
                         summary: message_preview(message),
-                        model: message.model.clone().filter(|model| !model.is_empty()),
+                        model,
+                        model_provider,
                         start_ms: Some(response_start),
                         end_ms,
                         duration_ms: duration_between(Some(response_start), end_ms),
@@ -386,12 +415,17 @@ fn build_steps<'a>(
                     cursor_ms = max_time(cursor_ms, step.end_ms.or(step.start_ms));
                     steps.push(step);
                 } else {
+                    let (model, model_provider) = model_and_provider(
+                        message.model.as_deref(),
+                        message.model_provider.as_deref(),
+                    );
                     let step = TimelineStep {
                         kind: TimelineStepKind::Tool,
                         session_id: detail.session.id.clone(),
                         title: message.tool_name.clone(),
                         summary: None,
-                        model: message.model.clone().filter(|model| !model.is_empty()),
+                        model,
+                        model_provider,
                         start_ms: metadata_ms(message, META_START_MS).or(timestamp),
                         end_ms: metadata_ms(message, META_END_MS).or(timestamp),
                         duration_ms: None,
@@ -435,12 +469,15 @@ fn build_assistant_step(
     } else {
         None
     };
+    let (model, model_provider) =
+        model_and_provider(message.model.as_deref(), message.model_provider.as_deref());
     TimelineStep {
         kind: TimelineStepKind::Assistant,
         session_id: session_id.to_owned(),
         title: None,
         summary: message_preview(message),
-        model: message.model.clone().filter(|model| !model.is_empty()),
+        model,
+        model_provider,
         start_ms,
         end_ms,
         duration_ms,
@@ -471,8 +508,28 @@ fn merge_assistant_message(
     } else if existing.summary.is_none() {
         existing.summary = next.summary;
     }
-    if existing.model.is_none() {
-        existing.model = next.model;
+    match (&existing.model, &next.model) {
+        (None, Some(_)) => {
+            existing.model = next.model;
+            existing.model_provider = next.model_provider;
+        }
+        (Some(current), Some(next_model)) if current != next_model => {
+            existing.model = next.model;
+            existing.model_provider = next.model_provider;
+        }
+        (Some(_), Some(_)) => {
+            if existing.model_provider.is_none() {
+                existing.model_provider = next.model_provider;
+            }
+        }
+        _ => {}
+    }
+    if existing
+        .model
+        .as_deref()
+        .is_none_or(|model| model.trim().is_empty())
+    {
+        existing.model_provider = None;
     }
     if next.tokens.is_some() {
         existing.tokens = next.tokens;
@@ -504,6 +561,10 @@ fn build_tool_step(
     let tokens = tool_use
         .and_then(|message| message.usage.clone())
         .or_else(|| tool_result.and_then(|message| message.usage.clone()));
+    let (model, model_provider) = model_and_provider(
+        tool_use.and_then(|message| message.model.as_deref()),
+        tool_use.and_then(|message| message.model_provider.as_deref()),
+    );
     TimelineStep {
         kind: TimelineStepKind::Tool,
         session_id: session_id.to_owned(),
@@ -511,9 +572,8 @@ fn build_tool_step(
             .and_then(|message| message.tool_name.clone())
             .or_else(|| tool_result.and_then(|message| message.tool_name.clone())),
         summary,
-        model: tool_use
-            .and_then(|message| message.model.clone())
-            .filter(|model| !model.is_empty()),
+        model,
+        model_provider,
         start_ms,
         end_ms,
         duration_ms: duration_between(start_ms, end_ms),
@@ -954,6 +1014,7 @@ mod tests {
         user.content = Some("please investigate".into());
         let mut assistant = message(MessageType::Assistant, "2026-01-01T10:00:05Z", "looking");
         assistant.model = Some("model-a".into());
+        assistant.model_provider = Some("provider-a".into());
         assistant.usage = Some(usage(100, 20));
         let mut tool_use = message(MessageType::ToolUse, "2026-01-01T10:00:06Z", "");
         tool_use.tool_name = Some("read".into());
@@ -991,6 +1052,15 @@ mod tests {
         assert_eq!(timeline.steps.len(), 4);
         assert_eq!(timeline.steps[0].kind, TimelineStepKind::User);
         assert_eq!(timeline.steps[1].kind, TimelineStepKind::Assistant);
+        assert_eq!(timeline.steps[1].model.as_deref(), Some("model-a"));
+        assert_eq!(
+            timeline.steps[1].model_provider.as_deref(),
+            Some("provider-a")
+        );
+        assert_eq!(
+            timeline.steps[1].selection_copy().model_provider.as_deref(),
+            Some("provider-a")
+        );
         assert_eq!(timeline.steps[1].duration_ms, Some(5_000));
         assert_eq!(timeline.steps[2].kind, TimelineStepKind::Tool);
         assert_eq!(timeline.steps[2].title.as_deref(), Some("read"));
@@ -1082,6 +1152,60 @@ mod tests {
         );
         assert!(timeline.steps[1].start_ms.is_none());
         assert!(timeline.steps[1].duration_ms.is_none());
+    }
+
+    #[test]
+    fn merged_assistant_fragments_keep_provider_aligned_with_model() {
+        let mut root = detail("root", SessionKind::Main, Vec::new());
+        let mut first = message(MessageType::Assistant, "2026-01-01T10:00:02Z", "part one");
+        first.model = Some("model-a".into());
+        first.model_provider = Some("provider-a".into());
+        first.metadata.insert("response_id".into(), json!("resp-1"));
+        let mut second = message(MessageType::Assistant, "2026-01-01T10:00:04Z", "part two");
+        second.model = Some("model-a".into());
+        second.model_provider = Some("provider-b".into());
+        second
+            .metadata
+            .insert("response_id".into(), json!("resp-1"));
+        let mut third = message(MessageType::Assistant, "2026-01-01T10:00:05Z", "part three");
+        third.model = Some("model-b".into());
+        third.model_provider = Some("provider-c".into());
+        third.metadata.insert("response_id".into(), json!("resp-1"));
+        root.messages = vec![first, second, third];
+        let timeline = build_timeline(&root, std::iter::empty());
+        assert_eq!(timeline.steps.len(), 1);
+        assert_eq!(timeline.steps[0].model.as_deref(), Some("model-b"));
+        assert_eq!(
+            timeline.steps[0].model_provider.as_deref(),
+            Some("provider-c")
+        );
+    }
+
+    #[test]
+    fn steps_without_model_do_not_expose_provider() {
+        let mut root = detail("root", SessionKind::Main, Vec::new());
+        let mut user = message(MessageType::User, "2026-01-01T10:00:00Z", "hello");
+        user.model_provider = Some("leak".into());
+        let mut assistant = message(MessageType::Assistant, "2026-01-01T10:00:02Z", "answer");
+        assistant.model = Some("   ".into());
+        assistant.model_provider = Some("leak".into());
+        let mut tool = message(MessageType::ToolUse, "2026-01-01T10:00:03Z", "");
+        tool.tool_name = Some("read".into());
+        tool.call_id = Some("call-1".into());
+        tool.model = Some(String::new());
+        tool.model_provider = Some("leak".into());
+        let mut result = message(MessageType::ToolResult, "2026-01-01T10:00:04Z", "");
+        result.call_id = Some("call-1".into());
+        root.messages = vec![user, assistant, tool, result];
+        let timeline = build_timeline(&root, std::iter::empty());
+        assert_eq!(timeline.steps.len(), 3);
+        assert!(timeline.steps.iter().all(|step| step.model.is_none()));
+        assert!(
+            timeline
+                .steps
+                .iter()
+                .all(|step| step.model_provider.is_none())
+        );
     }
 
     #[test]

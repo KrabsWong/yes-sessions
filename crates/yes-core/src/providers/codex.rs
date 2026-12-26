@@ -579,7 +579,29 @@ impl CodexProvider {
         })
     }
 
+    fn session_model_provider(records: &[Value]) -> Option<String> {
+        Self::metadata(records)
+            .get("model_provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|provider| !provider.is_empty())
+            .map(str::to_owned)
+    }
+
     fn parse_messages(&self, records: &[Value], cwd: Option<&Path>) -> Vec<SessionMessage> {
+        let model_provider = Self::session_model_provider(records);
+        self.parse_messages_with_provider(records, cwd, model_provider.as_deref())
+    }
+
+    fn parse_messages_with_provider(
+        &self,
+        records: &[Value],
+        cwd: Option<&Path>,
+        model_provider: Option<&str>,
+    ) -> Vec<SessionMessage> {
+        let model_provider = model_provider
+            .map(str::trim)
+            .filter(|provider| !provider.is_empty());
         let mut messages: Vec<SessionMessage> = Vec::new();
         let mut previous_total = None;
         let mut seen_responses = HashSet::new();
@@ -593,6 +615,8 @@ impl CodexProvider {
                 current_model = record
                     .pointer("/payload/model")
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
                     .map(str::to_owned);
                 continue;
             }
@@ -683,6 +707,9 @@ impl CodexProvider {
                     );
                     message.content = None;
                     message.model = current_model.clone();
+                    message.model_provider = current_model
+                        .as_ref()
+                        .and(model_provider.map(str::to_owned));
                     message.usage = Some(usage);
                     messages.push(message);
                 }
@@ -741,6 +768,9 @@ impl CodexProvider {
                         continue;
                     }
                     message.model = current_model.clone();
+                    message.model_provider = current_model
+                        .as_ref()
+                        .and(model_provider.map(str::to_owned));
                     if let Some(id) = payload.get("response_id").and_then(Value::as_str) {
                         message
                             .metadata
@@ -757,6 +787,9 @@ impl CodexProvider {
                     message.content = None;
                     message.reasoning_content = Some(reasoning);
                     message.model = current_model.clone();
+                    message.model_provider = current_model
+                        .as_ref()
+                        .and(model_provider.map(str::to_owned));
                     if let Some(id) = payload.get("response_id").and_then(Value::as_str) {
                         message
                             .metadata
@@ -788,6 +821,9 @@ impl CodexProvider {
                     message.tool_input = Some(input);
                     message.call_id = call_id.clone();
                     message.model = current_model.clone();
+                    message.model_provider = current_model
+                        .as_ref()
+                        .and(model_provider.map(str::to_owned));
                     if let Some(status) = payload.get("status").and_then(Value::as_str) {
                         message.metadata.insert("subtype".into(), json!(status));
                     }
@@ -832,6 +868,9 @@ impl CodexProvider {
                     });
                     message.call_id = call_id;
                     message.model = current_model.clone();
+                    message.model_provider = current_model
+                        .as_ref()
+                        .and(model_provider.map(str::to_owned));
                     if let Some(status) = payload.get("status").and_then(Value::as_str) {
                         message.metadata.insert("subtype".into(), json!(status));
                     }
@@ -1128,6 +1167,7 @@ impl CodexProvider {
             .map(str::to_owned)
             .or_else(|| Self::file_id(path))?;
         let cwd = meta.get("cwd").and_then(Value::as_str).map(PathBuf::from);
+        let model_provider = Self::session_model_provider(records);
         let mut messages = include_messages.then(|| {
             let own_records = (kind == SessionKind::Subagent)
                 .then(|| {
@@ -1149,7 +1189,14 @@ impl CodexProvider {
                         .map(|(_, record)| record.clone())
                         .collect::<Vec<_>>()
                 });
-            self.parse_messages(own_records.as_deref().unwrap_or(records), cwd.as_deref())
+            match own_records.as_deref() {
+                Some(own_records) => self.parse_messages_with_provider(
+                    own_records,
+                    cwd.as_deref(),
+                    model_provider.as_deref(),
+                ),
+                None => self.parse_messages(records, cwd.as_deref()),
+            }
         });
         if let Some(messages) = messages.as_mut() {
             self.link_subagents(&id, messages);
@@ -1399,6 +1446,69 @@ mod tests {
         assert_eq!(events[0]["timestamp"], "2026-09-10T23:59:59+08:00");
         assert_eq!(events[1]["timestamp"], "2026-09-11T00:00:01+08:00");
         assert!(events[2]["timestamp"].is_null());
+    }
+
+    #[test]
+    fn session_meta_model_provider_attaches_only_to_messages_with_model() {
+        let provider = CodexProvider::default();
+        let records = [
+            json!({"type":"session_meta","payload":{"id":"id","model_provider":" magpie "}}),
+            json!({"type":"turn_context","payload":{"model":"first"}}),
+            usage_event(usage_counts(100, 20, 0), usage_counts(100, 20, 0)),
+            usage_reply("Visible answer"),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"Read","call_id":"tool","arguments":"{}"}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"tool","output":"ok"}}),
+        ];
+        let messages = provider.parse_messages(&records, None);
+        assert!(messages.iter().any(|message| message.model.is_some()));
+        assert!(messages.iter().all(|message| message.model.is_none()
+            || message.model_provider.as_deref() == Some("magpie")));
+
+        for meta in [
+            json!({"type":"session_meta","payload":{"id":"id"}}),
+            json!({"type":"session_meta","payload":{"id":"id","model_provider":"  "}}),
+        ] {
+            let messages = provider.parse_messages(
+                &[
+                    meta,
+                    json!({"type":"turn_context","payload":{"model":"first"}}),
+                    usage_reply("Visible answer"),
+                ],
+                None,
+            );
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| message.model_provider.is_none())
+            );
+        }
+
+        let no_model = provider.parse_messages(
+            &[
+                json!({"type":"session_meta","payload":{"id":"id","model_provider":"magpie"}}),
+                usage_reply("No turn"),
+            ],
+            None,
+        );
+        assert!(
+            no_model
+                .iter()
+                .all(|message| message.model.is_none() && message.model_provider.is_none())
+        );
+
+        let blank_turn = provider.parse_messages(
+            &[
+                json!({"type":"session_meta","payload":{"id":"id","model_provider":"magpie"}}),
+                json!({"type":"turn_context","payload":{"model":"   "}}),
+                usage_reply("No model"),
+            ],
+            None,
+        );
+        assert!(
+            blank_turn
+                .iter()
+                .all(|message| message.model.is_none() && message.model_provider.is_none())
+        );
     }
 
     #[test]

@@ -18,7 +18,10 @@ use gpui_kit::*;
 use yes_core::mermaid::{ContentSegment, split_mermaid_blocks};
 use yes_core::{AppType, Language, MessageType, SessionMessage};
 
-use crate::{app::YesSessions, app_assets::ProviderIcon, i18n::tr, mermaid::MermaidDiagram};
+use crate::{
+    app::YesSessions, app_assets::ProviderIcon, i18n::tr, mermaid::MermaidDiagram,
+    model_display::model_badge_label,
+};
 
 #[derive(Clone, Copy)]
 pub struct ConversationOptions {
@@ -2121,15 +2124,20 @@ fn render_tool(
     let title = tool_display_name(&tool_name);
     let kind = tool_type(&tool_name);
     let model = tool_use
-        .and_then(|item| item.message.model.as_deref())
-        .filter(|model| !model.is_empty())
-        .or_else(|| {
-            tool_result
-                .and_then(|item| item.message.model.as_deref())
-                .filter(|model| !model.is_empty())
+        .into_iter()
+        .chain(tool_result)
+        .find_map(|item| {
+            let model = item
+                .message
+                .model
+                .as_deref()
+                .filter(|model| !model.is_empty())?;
+            Some(model_badge_label(
+                model,
+                item.message.model_provider.as_deref(),
+            ))
         })
-        .unwrap_or_default()
-        .to_owned();
+        .unwrap_or_default();
     let model = if model == group_model {
         String::new()
     } else {
@@ -2251,10 +2259,11 @@ fn render_tool(
                                             .child(title),
                                     )
                                     .when(!model.is_empty(), |view| {
+                                        let tooltip = model.clone();
                                         view.child(
                                             div()
                                                 .id(("tool-model", message_index))
-                                                .max_w(px(180.))
+                                                .max_w(px(260.))
                                                 .min_w_0()
                                                 .truncate()
                                                 .rounded(px(4.))
@@ -2263,7 +2272,10 @@ fn render_tool(
                                                 .py(px(2.))
                                                 .text_size(px(12.))
                                                 .text_color(cx.theme().foreground.opacity(0.78))
-                                                .child(model),
+                                                .child(model.clone())
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(tooltip.clone()).build(window, cx)
+                                                }),
                                         )
                                     })
                                     .child(
@@ -3446,7 +3458,17 @@ fn render_assistant_group(
     };
     let model = items
         .iter()
-        .find_map(|item| item.message.model.clone())
+        .find_map(|item| {
+            let model = item
+                .message
+                .model
+                .as_deref()
+                .filter(|model| !model.is_empty())?;
+            Some(model_badge_label(
+                model,
+                item.message.model_provider.as_deref(),
+            ))
+        })
         .unwrap_or_default();
     let group_keys = activity_keys(&items, options.show_thinking);
     let search_target = owner
@@ -3823,15 +3845,23 @@ fn render_assistant_group(
                                 .child(options.provider.display_name()),
                         )
                         .when(!model.is_empty(), |view| {
+                            let tooltip = model.clone();
                             view.child(
                                 div()
+                                    .id(("turn-model", turn_index))
+                                    .min_w_0()
+                                    .max_w(px(360.))
+                                    .truncate()
                                     .rounded(px(4.))
                                     .bg(cx.theme().muted)
                                     .px(px(6.))
                                     .py(px(2.))
                                     .text_size(px(12.))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(model),
+                                    .child(model.clone())
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tooltip.clone()).build(window, cx)
+                                    }),
                             )
                         })
                         .child(

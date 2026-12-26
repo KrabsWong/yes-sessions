@@ -538,8 +538,16 @@ fn render_assistant_group(
         .collect::<Vec<_>>();
     let model = messages
         .iter()
-        .find_map(|message| message.model.as_deref())
-        .filter(|model| !model.is_empty())
+        .find_map(|message| {
+            let model = message
+                .model
+                .as_deref()
+                .filter(|model| !model.trim().is_empty())?;
+            Some(crate::model_display::model_badge_label(
+                model,
+                message.model_provider.as_deref(),
+            ))
+        })
         .unwrap_or_default();
     let timestamp = messages
         .first()
@@ -568,7 +576,7 @@ fn render_assistant_group(
         if model.is_empty() {
             String::new()
         } else {
-            format!("<span class=\"model-badge\">{}</span>", escape_text(model))
+            format!("<span class=\"model-badge\">{}</span>", escape_text(&model))
         },
         escape_text(&timestamp)
     );
@@ -1145,6 +1153,42 @@ mod tests {
             "session_subagents",
         );
         assert!(files[0].html.contains("private reasoning"));
+    }
+
+    #[test]
+    fn assistant_model_badge_includes_provider() {
+        let mut message = SessionMessage::text(MessageType::Assistant, "t", "final");
+        message.model = Some("gpt-5".to_owned());
+        message.model_provider = Some("magpie".to_owned());
+        let mut bundle = ExportBundle {
+            details: vec![detail("main", None, vec![message.clone()])],
+            missing_children: Vec::new(),
+        };
+        let files = render_bundle(
+            &bundle,
+            options(Language::En),
+            "session.html",
+            "session_subagents",
+        );
+        assert!(
+            files[0]
+                .html
+                .contains("<span class=\"model-badge\">gpt-5 · magpie</span>")
+        );
+
+        message.model_provider = None;
+        bundle.details = vec![detail("main", None, vec![message])];
+        let files = render_bundle(
+            &bundle,
+            options(Language::En),
+            "session.html",
+            "session_subagents",
+        );
+        assert!(
+            files[0]
+                .html
+                .contains("<span class=\"model-badge\">gpt-5</span>")
+        );
     }
 
     #[test]
