@@ -22,7 +22,7 @@ Track locally recorded usage across tools, projects, models, and sessions with *
 
 - **Recover context**: Browse sessions by project, date, or working directory, with Git worktree indicators and optional archived OpenCode session visibility. Search messages, tool content, and session metadata across the active tool (`⇧⌘F`) with time-range, working-directory, and message-role filters, then jump directly to matching turns.
 - **Analyze token usage**: Aggregate locally recorded tokens by tool, project, model, session, or main/subagent split across preset or custom date ranges. Inspect daily trends in Bar or Line charts with Total, By model, and Cache split breakdowns.
-- **Follow the work**: Read Markdown, syntax-highlighted code, formatted JSON replies, reasoning, tool calls, attachments, Mermaid diagrams, and subagent trees. Expand collapsible system cards (subagent results, background shells, context compactions, injected context) or open linked OpenCode sessions triggered from Antigravity in a side companion window.
+- **Follow the work**: Read Markdown, syntax-highlighted code, formatted JSON replies, reasoning, tool calls, attachments, Mermaid diagrams, and subagent trees. Expand collapsible system cards (subagent results, background shells, context compactions, injected context) or open linked OpenCode or Pi sessions triggered from Antigravity in a side companion window.
 - **Inspect code and changes**: Browse the current project tree, search filenames, preview text and images, and review staged, unstaged, and untracked Git diffs in unified or side-by-side views.
 - **Export shareable snapshots**: Save a main session and its loadable subagent pages as self-contained static HTML with in-page role filters (enable the Export HTML header button in **Settings → Experience**). Exports respect current reading settings and omit remote images.
 - **Resume in a terminal**: Hand supported CLI sessions off to Ghostty, Kitty, or Terminal.app directly from the session header (enable the Resume header button in **Settings → Experience**).
@@ -38,7 +38,7 @@ Track locally recorded usage across tools, projects, models, and sessions with *
 | Claude Code | Yes | Yes (`claude`) |
 | OpenCode | Yes (v1 and v2 data, optional archived sessions) | Yes (`opencode` / `opencode2`) |
 | Codex CLI | Yes | Yes (`codex`) |
-| Antigravity | Yes (with linked OpenCode side view) | Yes (`agy`) |
+| Antigravity | Yes (with linked OpenCode and Pi side views) | Yes (`agy`) |
 | Cursor | Yes (IDE chats and agent transcripts) | No |
 | Pi | Yes (local JSONL sessions and tree branches) | Yes (`pi`) |
 

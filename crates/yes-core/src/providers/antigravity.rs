@@ -17,11 +17,13 @@ use crate::{
 
 use super::SessionProvider;
 use super::opencode::{find_linked_opencode_session_with_conn, open_linked_db};
+use super::pi::{PiProvider, command_mentions_pi, find_linked_pi_session};
 
 #[derive(Debug, Clone)]
 pub struct AntigravityProvider {
     root_dir: PathBuf,
     opencode_db_path: Option<PathBuf>,
+    pi_sessions_dir: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -49,6 +51,7 @@ impl Default for AntigravityProvider {
                 .unwrap_or_default()
                 .join(".gemini/antigravity-cli"),
             opencode_db_path: default_opencode_db_path(),
+            pi_sessions_dir: Some(PiProvider::default_sessions_dir()),
         }
     }
 }
@@ -58,11 +61,17 @@ impl AntigravityProvider {
         Self {
             root_dir,
             opencode_db_path: default_opencode_db_path(),
+            pi_sessions_dir: Some(PiProvider::default_sessions_dir()),
         }
     }
 
     pub fn with_opencode_db_path(mut self, path: Option<PathBuf>) -> Self {
         self.opencode_db_path = path;
+        self
+    }
+
+    pub fn with_pi_sessions_dir(mut self, path: Option<PathBuf>) -> Self {
+        self.pi_sessions_dir = path;
         self
     }
 
@@ -208,6 +217,43 @@ impl AntigravityProvider {
                 message.linked_session = find_linked_opencode_session_with_conn(
                     &connection,
                     &tables,
+                    command_line,
+                    workspace_path,
+                    timestamp_ms,
+                );
+            }
+        }
+        let needs_pi_linking = messages.iter().any(|message| {
+            message.message_type == MessageType::ToolUse
+                && message.tool_name.as_deref() == Some("run_command")
+                && command_line_from_message(message).is_some_and(command_mentions_pi)
+        });
+        if needs_pi_linking
+            && let Some(pi_sessions_dir) = self.pi_sessions_dir.as_deref()
+            && pi_sessions_dir.is_dir()
+        {
+            let pi_sessions = PiProvider::with_sessions_dir(pi_sessions_dir.to_path_buf())
+                .sessions()
+                .unwrap_or_default();
+            let workspace_path = session.directory.as_ref().and_then(|path| path.to_str());
+            for message in &mut messages {
+                if message.linked_session.is_some()
+                    || message.message_type != MessageType::ToolUse
+                    || message.tool_name.as_deref() != Some("run_command")
+                {
+                    continue;
+                }
+                let Some(command_line) = command_line_from_message(message) else {
+                    continue;
+                };
+                if !command_mentions_pi(command_line) {
+                    continue;
+                }
+                let Some(timestamp_ms) = parse_timestamp_ms(&message.timestamp) else {
+                    continue;
+                };
+                message.linked_session = find_linked_pi_session(
+                    &pi_sessions,
                     command_line,
                     workspace_path,
                     timestamp_ms,
@@ -1470,6 +1516,194 @@ mod tests {
         let provider = AntigravityProvider::with_root_dir(root.to_path_buf())
             .with_opencode_db_path(Some(root.join("missing-opencode.db")));
         let detail = provider.session_detail("conv-missing-db").unwrap().unwrap();
+        assert_eq!(detail.messages.len(), 1);
+        assert!(detail.messages[0].linked_session.is_none());
+    }
+    fn write_pi_session(dir: &Path, id: &str, timestamp: &str, cwd: &str, prompt: &str) {
+        let path = dir.join(format!("--tmp-project--/2026-12-16T04-00-00_{id}.jsonl"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let records = [
+            json!({
+                "type": "session",
+                "id": id,
+                "timestamp": timestamp,
+                "cwd": cwd
+            }),
+            json!({
+                "type": "message",
+                "id": "u1",
+                "parentId": null,
+                "timestamp": timestamp,
+                "message": {"role": "user", "content": prompt}
+            }),
+            json!({
+                "type": "message",
+                "id": "a1",
+                "parentId": "u1",
+                "timestamp": timestamp,
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "answer"}]
+                }
+            }),
+        ];
+        fs::write(
+            path,
+            records
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn links_pi_run_command_tool_uses_to_pi_sessions() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        create_summary_db(root);
+        insert_summary(
+            root,
+            "conv-linked",
+            "Linked session",
+            "",
+            4,
+            "2026-12-16T05:00:00Z",
+            r#"["file:///tmp/project"]"#,
+            "",
+            "planner",
+            "2026-12-16 04:00:00+00:00",
+        );
+        let pi_sessions = root.join("pi-sessions");
+        write_pi_session(
+            &pi_sessions,
+            "pi-explicit",
+            "2026-12-16T03:00:00.000Z",
+            "/tmp/project",
+            "explicit prompt from args",
+        );
+        write_pi_session(
+            &pi_sessions,
+            "pi-prompt-match",
+            "2026-12-16T04:10:01.000Z",
+            "/tmp/project",
+            "Implement the feature cleanly",
+        );
+        write_transcript(
+            root,
+            "conv-linked",
+            "transcript_full.jsonl",
+            &[
+                json!({
+                    "type": "PLANNER_RESPONSE",
+                    "content": "",
+                    "timestamp": "2026-12-16T04:00:01Z",
+                    "tool_calls": [{
+                        "name": "run_command",
+                        "args": {"CommandLine": "pi --session pi-explicit"}
+                    }]
+                }),
+                json!({
+                    "type": "PLANNER_RESPONSE",
+                    "content": "",
+                    "timestamp": "2026-12-16T04:10:00Z",
+                    "tool_calls": [{
+                        "name": "run_command",
+                        "args": {"CommandLine": "source ~/.zshrc 2>/dev/null || true\npi -p @/path/to/spec.md \"Implement the feature\""}
+                    }]
+                }),
+                json!({
+                    "type": "PLANNER_RESPONSE",
+                    "content": "",
+                    "timestamp": "2026-12-16T04:10:00Z",
+                    "tool_calls": [{
+                        "name": "run_command",
+                        "args": {"CommandLine": "pi -p --no-session \"Implement the feature cleanly\""}
+                    }]
+                }),
+                json!({
+                    "type": "PLANNER_RESPONSE",
+                    "content": "",
+                    "timestamp": "2026-12-16T04:20:00Z",
+                    "tool_calls": [{
+                        "name": "run_command",
+                        "args": {"CommandLine": "pi --help"}
+                    }]
+                }),
+            ],
+        );
+        let provider = AntigravityProvider::with_root_dir(root.to_path_buf())
+            .with_opencode_db_path(None)
+            .with_pi_sessions_dir(Some(pi_sessions));
+        let detail = provider.session_detail("conv-linked").unwrap().unwrap();
+        assert_eq!(detail.messages.len(), 4);
+
+        let explicit = detail.messages[0].linked_session.as_ref().unwrap();
+        assert_eq!(explicit.app_type, AppType::Pi);
+        assert_eq!(explicit.session_id, "pi-explicit");
+        assert_eq!(explicit.title, "explicit prompt from args");
+        assert_eq!(explicit.message_count, Some(2));
+
+        let matched = detail.messages[1].linked_session.as_ref().unwrap();
+        assert_eq!(matched.app_type, AppType::Pi);
+        assert_eq!(matched.session_id, "pi-prompt-match");
+        assert_eq!(matched.title, "Implement the feature cleanly");
+        assert_eq!(matched.message_count, Some(2));
+
+        assert!(detail.messages[2].linked_session.is_none());
+        assert!(detail.messages[3].linked_session.is_none());
+
+        let from_summary = provider
+            .session_detail_from_summary(&provider.sessions().unwrap()[0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(from_summary.messages.len(), detail.messages.len());
+        for (from_summary_message, detail_message) in
+            from_summary.messages.iter().zip(&detail.messages)
+        {
+            assert_eq!(
+                from_summary_message.linked_session,
+                detail_message.linked_session
+            );
+        }
+    }
+
+    #[test]
+    fn pi_link_is_skipped_when_pi_sessions_dir_is_missing() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        create_summary_db(root);
+        insert_summary(
+            root,
+            "conv-missing-pi",
+            "Missing Pi sessions",
+            "",
+            1,
+            "2026-12-16T05:00:00Z",
+            r#"["file:///tmp/project"]"#,
+            "",
+            "planner",
+            "2026-12-16 04:00:00+00:00",
+        );
+        write_transcript(
+            root,
+            "conv-missing-pi",
+            "transcript_full.jsonl",
+            &[json!({
+                "type": "PLANNER_RESPONSE",
+                "content": "",
+                "timestamp": "2026-12-16T04:00:01Z",
+                "tool_calls": [{
+                    "name": "run_command",
+                    "args": {"CommandLine": "pi -p \"hello\""}
+                }]
+            })],
+        );
+        let provider = AntigravityProvider::with_root_dir(root.to_path_buf())
+            .with_opencode_db_path(None)
+            .with_pi_sessions_dir(Some(root.join("missing-pi-sessions")));
+        let detail = provider.session_detail("conv-missing-pi").unwrap().unwrap();
         assert_eq!(detail.messages.len(), 1);
         assert!(detail.messages[0].linked_session.is_none());
     }

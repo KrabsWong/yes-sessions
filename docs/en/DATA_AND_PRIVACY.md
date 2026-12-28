@@ -32,7 +32,7 @@ The SQLite index is opened read-only. The list includes local sessions that are 
 
 ### Antigravity coverage
 
-`conversation_summaries.db` is opened read-only to list sessions and subagents. Opening a session reads its local transcript (`transcript_full.jsonl`, falling back to `transcript.jsonl`), media attachments, reasoning, tool calls/results, and token usage. Antigravity stores `input_tokens` as uncached input only; Yes Sessions adds `cache_read_tokens` (and cache writes when present) to report total input, so cache hit rate is calculated against the full prompt size. When a `run_command` tool call invokes `opencode run ...`, Yes Sessions queries `~/.local/share/opencode/opencode.db` read-only (if present) to link the matching OpenCode session for side-view inspection.
+`conversation_summaries.db` is opened read-only to list sessions and subagents. Opening a session reads its local transcript (`transcript_full.jsonl`, falling back to `transcript.jsonl`), media attachments, reasoning, tool calls/results, and token usage. Antigravity stores `input_tokens` as uncached input only; Yes Sessions adds `cache_read_tokens` (and cache writes when present) to report total input, so cache hit rate is calculated against the full prompt size. When a `run_command` tool call invokes `opencode run ...` or a Pi `pi` command, Yes Sessions queries `~/.local/share/opencode/opencode.db` or the local Pi sessions directory read-only (if present) to link the matching OpenCode or Pi session for side-view inspection. Ephemeral or informational Pi invocations such as `pi --no-session`, `pi --help`, and `pi --version` are not linked.
 
 ### Pi coverage
 

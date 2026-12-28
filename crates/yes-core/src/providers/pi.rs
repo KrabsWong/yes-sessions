@@ -13,8 +13,8 @@ use walkdir::WalkDir;
 
 use super::SessionProvider;
 use crate::{
-    AppType, AttachmentSource, MessageType, Session, SessionAttachment, SessionDetail,
-    SessionMessage,
+    AppType, AttachmentSource, LinkedSession, MessageType, Session, SessionAttachment,
+    SessionDetail, SessionMessage,
     model::{SessionKind, TokenUsage, ToolOutput},
     usage::{UsageEvent, apply_usage_events},
 };
@@ -29,19 +29,8 @@ pub struct PiProvider {
 
 impl Default for PiProvider {
     fn default() -> Self {
-        let env_override = std::env::var_os("PI_CODING_AGENT_SESSION_DIR")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from);
-        let agent_dir = std::env::var_os("PI_CODING_AGENT_DIR")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                dirs::home_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join(".pi/agent")
-            });
         Self {
-            sessions_dir: resolve_sessions_dir_with(env_override, &agent_dir),
+            sessions_dir: Self::default_sessions_dir(),
         }
     }
 }
@@ -74,6 +63,21 @@ fn expand_tilde(value: &str) -> PathBuf {
 }
 
 impl PiProvider {
+    pub(crate) fn default_sessions_dir() -> PathBuf {
+        let env_override = std::env::var_os("PI_CODING_AGENT_SESSION_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let agent_dir = std::env::var_os("PI_CODING_AGENT_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                dirs::home_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join(".pi/agent")
+            });
+        resolve_sessions_dir_with(env_override, &agent_dir)
+    }
+
     pub fn with_sessions_dir(sessions_dir: PathBuf) -> Self {
         Self { sessions_dir }
     }
@@ -1231,6 +1235,418 @@ fn parse_standalone_usage(
     Some(parsed)
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedPiRun {
+    session_id: Option<String>,
+    name: Option<String>,
+    prompt: Option<String>,
+    file_args: Vec<String>,
+    continue_session: bool,
+}
+
+const PI_REJECT_FLAGS: &[&str] = &[
+    "--help",
+    "-h",
+    "--version",
+    "-v",
+    "--list-models",
+    "--export",
+    "--no-session",
+];
+
+const PI_UTILITY_SUBCOMMANDS: &[&str] = &[
+    "install",
+    "remove",
+    "uninstall",
+    "update",
+    "list",
+    "config",
+    "auth",
+    "mcp",
+];
+
+const PI_VALUE_FLAGS: &[&str] = &[
+    "--session",
+    "--session-id",
+    "--session-dir",
+    "-n",
+    "--name",
+    "--provider",
+    "--model",
+    "--api-key",
+    "--system-prompt",
+    "--append-system-prompt",
+    "--mode",
+    "--fork",
+    "--agent-dir",
+    "--models",
+    "--tools",
+    "-t",
+    "--exclude-tools",
+    "-xt",
+    "--thinking",
+    "--extension",
+    "-e",
+    "--skill",
+    "--prompt-template",
+    "--theme",
+    "--use-theme",
+    "--tui-mode",
+];
+
+fn flush_pi_token(tokens: &mut Vec<String>, current: &mut String, in_token: &mut bool) {
+    if *in_token {
+        tokens.push(std::mem::take(current));
+        *in_token = false;
+    }
+}
+
+fn flush_pi_segment(segments: &mut Vec<Vec<String>>, tokens: &mut Vec<String>) {
+    if !tokens.is_empty() {
+        segments.push(std::mem::take(tokens));
+    }
+}
+
+fn split_shell_segments(command_line: &str) -> Vec<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut chars = command_line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' | '"' => {
+                in_token = true;
+                let quote = ch;
+                while let Some(next) = chars.next() {
+                    if next == quote {
+                        break;
+                    }
+                    if quote == '"' && next == '\\' {
+                        if let Some(escaped) = chars.next() {
+                            current.push(escaped);
+                        }
+                    } else {
+                        current.push(next);
+                    }
+                }
+            }
+            '\\' => {
+                in_token = true;
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            ';' | '\n' => {
+                flush_pi_token(&mut tokens, &mut current, &mut in_token);
+                flush_pi_segment(&mut segments, &mut tokens);
+            }
+            '&' => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    flush_pi_token(&mut tokens, &mut current, &mut in_token);
+                    flush_pi_segment(&mut segments, &mut tokens);
+                } else {
+                    in_token = true;
+                    current.push(ch);
+                }
+            }
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                flush_pi_token(&mut tokens, &mut current, &mut in_token);
+                flush_pi_segment(&mut segments, &mut tokens);
+            }
+            ch if ch.is_whitespace() => {
+                flush_pi_token(&mut tokens, &mut current, &mut in_token);
+            }
+            ch => {
+                in_token = true;
+                current.push(ch);
+            }
+        }
+    }
+    flush_pi_token(&mut tokens, &mut current, &mut in_token);
+    flush_pi_segment(&mut segments, &mut tokens);
+    segments
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    !first.is_ascii_digit()
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn is_pi_command(token: &str) -> bool {
+    Path::new(token).file_name().and_then(|name| name.to_str()) == Some("pi")
+}
+
+fn segment_pi_args(segment: &[String]) -> Option<&[String]> {
+    let mut index = 0;
+    while index < segment.len() && is_env_assignment(&segment[index]) {
+        index += 1;
+    }
+    let command = segment.get(index)?;
+    if !is_pi_command(command) {
+        return None;
+    }
+    Some(&segment[index + 1..])
+}
+
+pub(crate) fn command_mentions_pi(command_line: &str) -> bool {
+    split_shell_segments(command_line)
+        .iter()
+        .any(|segment| segment_pi_args(segment).is_some())
+}
+
+fn non_empty_owned(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn collapse_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_pi_args(args: &[String]) -> Option<ParsedPiRun> {
+    let mut parsed = ParsedPiRun::default();
+    let mut prompt_parts = Vec::new();
+    let mut index = 0;
+    let mut end_of_options = false;
+    let mut first_positional_seen = false;
+    while index < args.len() {
+        let token = &args[index];
+        if !end_of_options && token == "--" {
+            end_of_options = true;
+            index += 1;
+            continue;
+        }
+        if !end_of_options && token.starts_with('-') && token != "-" {
+            if let Some((flag, value)) = token.split_once('=')
+                && flag.starts_with('-')
+            {
+                if PI_REJECT_FLAGS.contains(&flag) {
+                    return None;
+                }
+                match flag {
+                    "--session" | "--session-id" => {
+                        parsed.session_id = non_empty_owned(value);
+                    }
+                    "-n" | "--name" => {
+                        parsed.name = non_empty_owned(value);
+                    }
+                    "--session-dir" => {}
+                    _ => {}
+                }
+                index += 1;
+                continue;
+            }
+            if PI_REJECT_FLAGS.contains(&token.as_str()) {
+                return None;
+            }
+            match token.as_str() {
+                "-c" | "--continue" => parsed.continue_session = true,
+                "--session" | "--session-id" => {
+                    if let Some(value) = args.get(index + 1) {
+                        parsed.session_id = non_empty_owned(value);
+                    }
+                    index += 1;
+                }
+                "-n" | "--name" => {
+                    if let Some(value) = args.get(index + 1) {
+                        parsed.name = non_empty_owned(value);
+                    }
+                    index += 1;
+                }
+                flag if PI_VALUE_FLAGS.contains(&flag) => {
+                    index += 1;
+                }
+                _ => {}
+            }
+            index += 1;
+            continue;
+        }
+        if !first_positional_seen {
+            first_positional_seen = true;
+            if PI_UTILITY_SUBCOMMANDS.contains(&token.as_str()) {
+                return None;
+            }
+        }
+        if let Some(file) = token.strip_prefix('@') {
+            if !file.trim().is_empty() {
+                parsed.file_args.push(file.to_owned());
+            }
+        } else if !token.is_empty() {
+            prompt_parts.push(token.clone());
+        }
+        index += 1;
+    }
+    let prompt = collapse_whitespace(&prompt_parts.join(" "));
+    parsed.prompt = (!prompt.is_empty()).then_some(prompt);
+    if parsed.session_id.is_none()
+        && parsed.name.is_none()
+        && parsed.prompt.is_none()
+        && parsed.file_args.is_empty()
+        && !parsed.continue_session
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn parse_pi_run(command_line: &str) -> Option<ParsedPiRun> {
+    for segment in split_shell_segments(command_line) {
+        let Some(args) = segment_pi_args(&segment) else {
+            continue;
+        };
+        if let Some(parsed) = parse_pi_args(args) {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn linked_session_from_pi(session: &Session) -> LinkedSession {
+    LinkedSession {
+        app_type: AppType::Pi,
+        session_id: session.id.clone(),
+        title: session.first_message.clone(),
+        message_count: Some(session.message_count),
+    }
+}
+
+fn session_file_matches(session: &Session, id: &str) -> bool {
+    let path = Path::new(id);
+    if session.file_path == path {
+        return true;
+    }
+    matches!(
+        (session.file_path.canonicalize(), path.canonicalize()),
+        (Ok(left), Ok(right)) if left == right
+    )
+}
+
+fn find_pi_session_by_id<'a>(sessions: &'a [Session], id: &str) -> Option<&'a Session> {
+    if let Some(session) = sessions
+        .iter()
+        .find(|session| session.id == id || session_file_matches(session, id))
+    {
+        return Some(session);
+    }
+    if id.len() < 6 {
+        return None;
+    }
+    sessions
+        .iter()
+        .filter(|session| session.id.starts_with(id))
+        .max_by(|left, right| {
+            left.updated_at
+                .cmp(&right.updated_at)
+                .then_with(|| left.created_at.cmp(&right.created_at))
+        })
+}
+
+fn pi_prompt_prefix_matches(prompt: &str, first_message: &str) -> bool {
+    let prompt = collapse_whitespace(prompt);
+    let first_message = collapse_whitespace(first_message);
+    if prompt.is_empty() || first_message.is_empty() {
+        return false;
+    }
+    first_message.starts_with(&prompt) || prompt.starts_with(&first_message)
+}
+
+fn pi_file_arg_matches(first_message: &str, file_args: &[String]) -> bool {
+    let first_message = first_message.trim();
+    if first_message.is_empty() {
+        return false;
+    }
+    file_args.iter().any(|arg| {
+        let basename = Path::new(arg)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(arg.as_str());
+        !basename.is_empty() && basename == first_message
+    })
+}
+
+fn pi_workspace_matches(directory: &Path, workspace_path: &str) -> bool {
+    directory.to_string_lossy().trim_end_matches('/') == workspace_path.trim_end_matches('/')
+}
+
+pub(crate) fn find_linked_pi_session(
+    sessions: &[Session],
+    command_line: &str,
+    workspace_path: Option<&str>,
+    timestamp_ms: i64,
+) -> Option<LinkedSession> {
+    let parsed = parse_pi_run(command_line)?;
+    if let Some(session_id) = parsed.session_id.as_deref() {
+        return find_pi_session_by_id(sessions, session_id).map(linked_session_from_pi);
+    }
+
+    let window_start = timestamp_ms.saturating_sub(5_000);
+    let window_end = timestamp_ms.saturating_add(180_000);
+    let workspace = workspace_path.filter(|path| !path.trim().is_empty());
+    let mut best: Option<(&Session, bool, bool, u64)> = None;
+    for session in sessions {
+        let in_window = if parsed.continue_session {
+            (session.updated_at >= window_start && session.updated_at <= window_end)
+                || (session.created_at >= window_start && session.created_at <= window_end)
+        } else {
+            session.created_at >= window_start && session.created_at <= window_end
+        };
+        if !in_window {
+            continue;
+        }
+        if let Some(workspace) = workspace {
+            let Some(directory) = session.directory.as_deref() else {
+                continue;
+            };
+            if !pi_workspace_matches(directory, workspace) {
+                continue;
+            }
+        }
+        let name_matches = parsed
+            .name
+            .as_deref()
+            .is_some_and(|name| name.trim() == session.first_message.trim());
+        let prompt_matches = if let Some(prompt) = parsed.prompt.as_deref() {
+            pi_prompt_prefix_matches(prompt, &session.first_message)
+        } else if !parsed.file_args.is_empty() {
+            pi_file_arg_matches(&session.first_message, &parsed.file_args)
+        } else {
+            false
+        };
+        let distance = if parsed.continue_session {
+            session.updated_at.abs_diff(timestamp_ms)
+        } else {
+            session.created_at.abs_diff(timestamp_ms)
+        };
+        let better = match &best {
+            None => true,
+            Some((_, best_name, best_prompt, best_distance)) => {
+                (name_matches, prompt_matches) > (*best_name, *best_prompt)
+                    || ((name_matches, prompt_matches) == (*best_name, *best_prompt)
+                        && distance < *best_distance)
+            }
+        };
+        if better {
+            best = Some((session, name_matches, prompt_matches, distance));
+        }
+    }
+    let (session, _, _, _) = best?;
+    Some(linked_session_from_pi(session))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2338,5 +2754,228 @@ mod extra_tests {
         assert_eq!(messages[5].metadata.get("subtype"), Some(&json!("error")));
         assert_eq!(messages[7].call_id.as_deref(), Some("be3"));
         assert_eq!(messages[7].metadata.get("subtype"), Some(&json!("error")));
+    }
+    #[test]
+    fn parses_multiline_and_chained_pi_commands() {
+        let parsed = parse_pi_run(
+            "source ~/.zshrc 2>/dev/null || true\n\
+             pi -p --model tencent-token-plan/deepseek-v4.1-flash-1214 @/path/to/spec.md \"Implement the feature\"",
+        )
+        .unwrap();
+        assert_eq!(parsed.prompt.as_deref(), Some("Implement the feature"));
+        assert_eq!(parsed.file_args, vec!["/path/to/spec.md"]);
+        assert_eq!(parsed.session_id, None);
+        assert_eq!(parsed.name, None);
+        assert!(!parsed.continue_session);
+
+        let chained = parse_pi_run(
+            "cd /tmp/repo && TENCENT_TOKEN_PLAN_API_KEY=secret pi -p --model foo \"Fix   bug\"",
+        )
+        .unwrap();
+        assert_eq!(chained.prompt.as_deref(), Some("Fix bug"));
+        assert!(chained.file_args.is_empty());
+
+        let after_separator = parse_pi_run("pi -p -- --not-a-flag").unwrap();
+        assert_eq!(after_separator.prompt.as_deref(), Some("--not-a-flag"));
+    }
+
+    #[test]
+    fn parses_pi_flags_and_rejects_non_session_invocations() {
+        let session = parse_pi_run("pi --session ses-123").unwrap();
+        assert_eq!(session.session_id.as_deref(), Some("ses-123"));
+        let session_eq = parse_pi_run("pi --session-id=ses-456").unwrap();
+        assert_eq!(session_eq.session_id.as_deref(), Some("ses-456"));
+        let named = parse_pi_run("pi --name \"My Session\"").unwrap();
+        assert_eq!(named.name.as_deref(), Some("My Session"));
+        let continued = parse_pi_run("pi -c").unwrap();
+        assert!(continued.continue_session);
+        let continued_long = parse_pi_run("pi --continue --session-dir /tmp/pi").unwrap();
+        assert!(continued_long.continue_session);
+
+        assert!(parse_pi_run("pi -p --model foo").is_none());
+        for command in [
+            "pi --no-session \"hello\"",
+            "pi --help",
+            "pi -h",
+            "pi --version",
+            "pi -v",
+            "pi --list-models",
+            "pi --export session.jsonl",
+            "pi auth check",
+            "pi config",
+            "pi mcp list",
+            "which pi",
+            "echo pi",
+            "git checkout -b feature/pi-session-support",
+        ] {
+            assert!(parse_pi_run(command).is_none(), "should reject: {command}");
+        }
+
+        assert!(command_mentions_pi("source ~/.zshrc\npi -p hi"));
+        assert!(command_mentions_pi("pi --help"));
+        assert!(!command_mentions_pi("which pi"));
+        assert!(!command_mentions_pi("echo pi"));
+        assert!(!command_mentions_pi(
+            "git checkout -b feature/pi-session-support"
+        ));
+    }
+
+    fn test_pi_session(
+        id: &str,
+        first_message: &str,
+        directory: &str,
+        created_at: i64,
+        updated_at: i64,
+    ) -> Session {
+        Session {
+            id: id.to_owned(),
+            app_type: AppType::Pi,
+            file_name: format!("{id}.jsonl"),
+            file_path: PathBuf::from(format!("/tmp/{id}.jsonl")),
+            created_at,
+            updated_at,
+            message_count: 3,
+            first_message: first_message.to_owned(),
+            last_message: String::new(),
+            directory: Some(PathBuf::from(directory)),
+            uuid: None,
+            kind: SessionKind::Main,
+            parent_session_id: None,
+            agent_type: None,
+            archived: false,
+            is_worktree: false,
+        }
+    }
+
+    #[test]
+    fn matches_pi_sessions_by_workspace_time_prompt_name_and_ids() {
+        let base = 1_760_000_000_000i64;
+        let sessions = vec![
+            test_pi_session(
+                "session-abcdef",
+                "Implement the feature cleanly",
+                "/tmp/project",
+                base,
+                base,
+            ),
+            test_pi_session(
+                "wrong-workspace",
+                "Implement the feature cleanly",
+                "/tmp/other",
+                base + 1_000,
+                base + 1_000,
+            ),
+            test_pi_session(
+                "early-session",
+                "Implement the feature cleanly",
+                "/tmp/project",
+                base - 10_000,
+                base - 10_000,
+            ),
+            test_pi_session(
+                "mismatch-session",
+                "Something else",
+                "/tmp/project",
+                base + 2_000,
+                base + 2_000,
+            ),
+            test_pi_session(
+                "named-session",
+                "Named Title",
+                "/tmp/project",
+                base + 3_000,
+                base + 3_000,
+            ),
+            test_pi_session(
+                "file-session",
+                "spec.md",
+                "/tmp/project",
+                base + 500,
+                base + 500,
+            ),
+            test_pi_session(
+                "continue-session",
+                "Continue this conversation",
+                "/tmp/project",
+                base - 1_000_000,
+                base + 50_000,
+            ),
+        ];
+
+        let matched = find_linked_pi_session(
+            &sessions,
+            "pi -p \"Implement the feature\"",
+            Some("/tmp/project/"),
+            base,
+        )
+        .unwrap();
+        assert_eq!(matched.app_type, AppType::Pi);
+        assert_eq!(matched.session_id, "session-abcdef");
+        assert_eq!(matched.title, "Implement the feature cleanly");
+        assert_eq!(matched.message_count, Some(3));
+
+        let by_path = find_linked_pi_session(
+            &sessions,
+            "pi --session /tmp/session-abcdef.jsonl",
+            Some("/tmp/other"),
+            base + 10_000_000,
+        )
+        .unwrap();
+        assert_eq!(by_path.session_id, "session-abcdef");
+
+        let by_prefix =
+            find_linked_pi_session(&sessions, "pi --session session-", None, base).unwrap();
+        assert_eq!(by_prefix.session_id, "session-abcdef");
+
+        let by_explicit =
+            find_linked_pi_session(&sessions, "pi --session-id=named-session", None, 0).unwrap();
+        assert_eq!(by_explicit.session_id, "named-session");
+
+        assert!(
+            find_linked_pi_session(
+                &sessions,
+                "pi --session missing-id \"Implement the feature\"",
+                Some("/tmp/project"),
+                base,
+            )
+            .is_none()
+        );
+
+        let by_name = find_linked_pi_session(
+            &sessions,
+            "pi --name \"Named Title\"",
+            Some("/tmp/project"),
+            base,
+        )
+        .unwrap();
+        assert_eq!(by_name.session_id, "named-session");
+
+        let by_file = find_linked_pi_session(
+            &sessions,
+            "pi @/path/to/spec.md",
+            Some("/tmp/project"),
+            base,
+        )
+        .unwrap();
+        assert_eq!(by_file.session_id, "file-session");
+
+        let by_continue = find_linked_pi_session(
+            &sessions,
+            "pi -c \"Continue this conversation\"",
+            Some("/tmp/project"),
+            base,
+        )
+        .unwrap();
+        assert_eq!(by_continue.session_id, "continue-session");
+
+        assert!(
+            find_linked_pi_session(
+                &sessions,
+                "pi -p \"Implement the feature\"",
+                Some("/tmp/project"),
+                base + 200_000,
+            )
+            .is_none()
+        );
     }
 }
