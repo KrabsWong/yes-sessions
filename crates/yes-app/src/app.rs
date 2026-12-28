@@ -86,6 +86,7 @@ fn source_file_signature(path: PathBuf) -> Option<SourceFileSignature> {
 }
 
 fn sidebar_session_title(session: &Session, title: String) -> String {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     if session.kind != yes_core::model::SessionKind::Subagent {
         return title;
     }
@@ -7090,6 +7091,26 @@ mod tests {
         assert_eq!(
             sidebar_session_title(&main, "Main task".into()),
             "Main task"
+        );
+    }
+
+    #[test]
+    fn sidebar_titles_collapse_multiline_whitespace() {
+        let mut main = session("root", None);
+        assert_eq!(
+            sidebar_session_title(&main, "First line\nsecond line\r\nthird".into()),
+            "First line second line third"
+        );
+        let mut child = session("child", Some("root"));
+        child.agent_type = Some("explorer".into());
+        assert_eq!(
+            sidebar_session_title(&child, "First line\n\n  second\tline".into()),
+            "[explorer] First line second line"
+        );
+        main.agent_type = Some("Planner".into());
+        assert_eq!(
+            sidebar_session_title(&main, "Only\r\none".into()),
+            "Only one"
         );
     }
 

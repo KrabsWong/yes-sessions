@@ -4,7 +4,7 @@
 
 [English](README.md) · 中文
 
-Yes Sessions 将 CodeBuddy CLI、CodeBuddy CN、WorkBuddy、Claude Code、OpenCode、Codex CLI、Antigravity 和 Cursor 的本地历史集中到一个原生 macOS 界面。找回之前的提问、查看工具调用与 Token 用量、预览项目文件与 Git 变更，或回到终端继续工作，无需逐个翻找日志文件。
+Yes Sessions 将 CodeBuddy CLI、CodeBuddy CN、WorkBuddy、Claude Code、OpenCode、Codex CLI、Antigravity、Cursor 和 Pi 的本地历史集中到一个原生 macOS 界面。找回之前的提问、查看工具调用与 Token 用量、预览项目文件与 Git 变更，或回到终端继续工作，无需逐个翻找日志文件。
 
 | Dark | Light |
 | :--- | :--- |
@@ -22,7 +22,7 @@ Yes Sessions 将 CodeBuddy CLI、CodeBuddy CN、WorkBuddy、Claude Code、OpenCo
 
 - **找回上下文**：按项目、日期或工作目录浏览会话，支持 Git Worktree 标识和可选的 OpenCode 已归档会话展示；支持跨会话搜索当前工具的消息、工具内容和会话信息（`⇧⌘F`），按时间范围、工作目录和消息角色筛选并直接跳转。
 - **分析 Token 用量**：在预设或自定义日期范围内，按工具、项目、模型、会话或主会话／子代理分布汇总本地记录的用量；通过柱状图或折线图查看总量、按模型或按缓存拆解的每日趋势。
-- **读懂执行过程**：查看 Markdown、代码高亮、格式化 JSON 回复、思考内容、工具调用、附件、Mermaid 图表和子会话树；展开可折叠系统消息卡片（子任务结果、后台命令、上下文压缩摘要、自动注入上下文）以及 CodeBuddy CN 的附加上下文；在 Antigravity 中点击关联的 OpenCode 会话并在旁窗口同步查看。
+- **读懂执行过程**：查看 Markdown、代码高亮、格式化 JSON 回复、思考内容、工具调用、附件、Mermaid 图表和子会话树；展开可折叠系统消息卡片（子任务结果、后台命令、上下文压缩摘要、自动注入上下文）以及 CodeBuddy CN 的附加上下文；在 Antigravity 中点击关联的 OpenCode 或 Pi 会话并在旁窗口同步查看。
 - **查看代码与变更**：在右侧面板浏览当前项目文件、搜索文件名、预览文本与图片，并以合并或左右对比视图查看已暂存、未暂存和未跟踪的 Git 变更。
 - **导出可分享快照**：将主会话及可加载的子 Agent 页面导出为本地静态 HTML，保留页面内角色筛选并遵循当前阅读设置（可在「设置 → 体验」中开启导出入口）；远端图片不会下载。
 - **在终端恢复工作**：将支持的 CLI 会话交给 Ghostty、Kitty 或系统终端继续执行（可在「设置 → 体验」中开启恢复入口）。
@@ -38,8 +38,9 @@ Yes Sessions 将 CodeBuddy CLI、CodeBuddy CN、WorkBuddy、Claude Code、OpenCo
 | Claude Code | 支持 | 支持（`claude`） |
 | OpenCode | 支持（兼容 v1 与 v2 数据，可选展示已归档会话） | 支持（`opencode` / `opencode2`） |
 | Codex CLI | 支持 | 支持（`codex`） |
-| Antigravity | 支持（支持关联 OpenCode 旁窗口查看） | 支持（`agy`） |
+| Antigravity | 支持（支持关联 OpenCode 与 Pi 旁窗口查看） | 支持（`agy`） |
 | Cursor | 支持（IDE 会话与 Agent 会话记录） | 不支持 |
+| Pi | 支持（本地 JSONL 会话与树状分支） | 支持（`pi`） |
 
 展示内容取决于原工具实际保存的本地记录。Yes Sessions 不会补全缺失消息，也不提供模型服务；恢复会话需要本机已安装并配置好对应 CLI。
 

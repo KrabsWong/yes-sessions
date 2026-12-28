@@ -965,15 +965,31 @@ fn tool_input_rows(
     input
         .into_iter()
         .flat_map(|input| input.iter())
-        .filter(|(key, _)| {
+        .filter(|(key, value)| {
             !omit_edit_strings
-                || !matches!(
-                    key.as_str(),
-                    "old_string" | "new_string" | "oldString" | "newString"
-                )
+                || match key.as_str() {
+                    "old_string" | "new_string" | "oldString" | "newString" | "oldText"
+                    | "newText" => false,
+                    "edits" => !value
+                        .as_array()
+                        .is_some_and(|edits| edits.len() == 1 && edits[0].is_object()),
+                    _ => true,
+                }
         })
         .map(|(key, value)| (key.clone(), format_tool_value(value)))
         .collect()
+}
+
+fn edit_pair<'a>(
+    object: &'a serde_json::Map<String, serde_json::Value>,
+) -> Option<(&'a str, &'a str)> {
+    let old = ["old_string", "oldString", "oldText"]
+        .into_iter()
+        .find_map(|key| object.get(key).and_then(serde_json::Value::as_str))?;
+    let new = ["new_string", "newString", "newText"]
+        .into_iter()
+        .find_map(|key| object.get(key).and_then(serde_json::Value::as_str))?;
+    Some((old, new))
 }
 
 fn edit_strings<'a>(
@@ -984,15 +1000,13 @@ fn edit_strings<'a>(
         return None;
     }
     let input = input?;
-    let old = input
-        .get("old_string")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| input.get("oldString").and_then(serde_json::Value::as_str))?;
-    let new = input
-        .get("new_string")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| input.get("newString").and_then(serde_json::Value::as_str))?;
-    Some((old, new))
+    edit_pair(input).or_else(|| {
+        let edits = input.get("edits")?.as_array()?;
+        if edits.len() != 1 {
+            return None;
+        }
+        edit_pair(edits[0].as_object()?)
+    })
 }
 
 fn render_edit_diff(
@@ -4295,6 +4309,52 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn pi_edit_schema_renders_inline_diff_and_hides_edit_rows() {
+        let direct = json!({"path": "/tmp/a.rs", "oldText": "before", "newText": "after"});
+        let edits = json!({
+            "path": "/tmp/a.rs",
+            "edits": [{"oldText": "before", "newText": "after"}]
+        });
+        let multiple = json!({
+            "path": "/tmp/a.rs",
+            "edits": [
+                {"oldText": "a", "newText": "b"},
+                {"oldText": "c", "newText": "d"}
+            ]
+        });
+        assert_eq!(
+            super::edit_strings("edit", direct.as_object()),
+            Some(("before", "after"))
+        );
+        assert_eq!(
+            super::edit_strings("edit", edits.as_object()),
+            Some(("before", "after"))
+        );
+        assert_eq!(super::edit_strings("edit", multiple.as_object()), None);
+
+        let rows = super::tool_input_rows(direct.as_object(), true);
+        assert!(
+            rows.iter()
+                .any(|(key, value)| key == "path" && value == "/tmp/a.rs")
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|(key, _)| key == "oldText" || key == "newText")
+        );
+
+        let rows = super::tool_input_rows(edits.as_object(), true);
+        assert!(
+            rows.iter()
+                .any(|(key, value)| key == "path" && value == "/tmp/a.rs")
+        );
+        assert!(!rows.iter().any(|(key, _)| key == "edits"));
+
+        let rows = super::tool_input_rows(multiple.as_object(), false);
+        assert!(rows.iter().any(|(key, _)| key == "edits"));
     }
 
     #[test]
