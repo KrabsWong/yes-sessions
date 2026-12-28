@@ -68,6 +68,8 @@ pub struct AppSettings {
     pub auto_start: bool,
     pub lightweight_mode: bool,
     pub default_app: Option<AppType>,
+    #[serde(default)]
+    pub hidden_apps: Vec<AppType>,
     pub collapse_bash_blocks: bool,
     pub enable_title_marquee: bool,
     pub show_thinking_content: bool,
@@ -81,6 +83,30 @@ pub struct AppSettings {
     pub preferred_terminal: PreferredTerminal,
 }
 
+impl AppSettings {
+    pub fn visible_apps(&self) -> Vec<AppType> {
+        let visible = AppType::ALL
+            .into_iter()
+            .filter(|app| !self.hidden_apps.contains(app))
+            .collect::<Vec<_>>();
+        if visible.is_empty() {
+            AppType::ALL.to_vec()
+        } else {
+            visible
+        }
+    }
+
+    pub fn is_app_visible(&self, app: AppType) -> bool {
+        self.visible_apps().contains(&app)
+    }
+
+    pub fn effective_default_app(&self) -> AppType {
+        self.default_app
+            .filter(|app| self.is_app_visible(*app))
+            .unwrap_or_else(|| self.visible_apps()[0])
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -89,6 +115,7 @@ impl Default for AppSettings {
             auto_start: false,
             lightweight_mode: false,
             default_app: None,
+            hidden_apps: Vec::new(),
             collapse_bash_blocks: true,
             enable_title_marquee: true,
             show_thinking_content: false,
@@ -189,6 +216,61 @@ mod tests {
                 .get("enableTimelineSwitcher"),
             Some(&true.into())
         );
+    }
+
+    #[test]
+    fn hidden_apps_default_empty_and_visible_apps_cover_all() {
+        let settings = AppSettings::default();
+        assert!(settings.hidden_apps.is_empty());
+        assert_eq!(settings.visible_apps(), AppType::ALL.to_vec());
+        for app in AppType::ALL {
+            assert!(settings.is_app_visible(app));
+        }
+        assert_eq!(settings.effective_default_app(), AppType::ALL[0]);
+    }
+
+    #[test]
+    fn hidden_apps_round_trip_camel_case() {
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"hiddenApps":["claude","codex"]}"#).unwrap();
+        assert_eq!(settings.hidden_apps, vec![AppType::Claude, AppType::Codex]);
+        assert!(!settings.is_app_visible(AppType::Claude));
+        assert!(!settings.is_app_visible(AppType::Codex));
+        assert!(settings.is_app_visible(AppType::Pi));
+
+        let serialized = serde_json::to_value(&settings).unwrap();
+        assert_eq!(
+            serialized.get("hiddenApps"),
+            Some(&serde_json::json!(["claude", "codex"]))
+        );
+    }
+
+    #[test]
+    fn all_hidden_apps_fall_back_to_all_apps() {
+        let settings = AppSettings {
+            hidden_apps: AppType::ALL.to_vec(),
+            ..AppSettings::default()
+        };
+        assert_eq!(settings.visible_apps(), AppType::ALL.to_vec());
+        assert!(settings.is_app_visible(AppType::CodeBuddy));
+        assert!(settings.is_app_visible(AppType::Pi));
+    }
+
+    #[test]
+    fn effective_default_app_falls_back_when_hidden_or_unset() {
+        let settings = AppSettings {
+            default_app: Some(AppType::Claude),
+            hidden_apps: vec![AppType::CodeBuddy, AppType::Claude],
+            ..AppSettings::default()
+        };
+        assert_eq!(settings.effective_default_app(), AppType::CodeBuddyCn);
+
+        let visible_default = AppSettings {
+            default_app: Some(AppType::Pi),
+            hidden_apps: vec![AppType::Claude],
+            ..AppSettings::default()
+        };
+        assert_eq!(visible_default.effective_default_app(), AppType::Pi);
     }
 
     #[test]

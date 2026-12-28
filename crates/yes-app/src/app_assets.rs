@@ -44,6 +44,20 @@ impl AssetSource for AppAssets {
 }
 
 #[derive(Clone, Copy)]
+pub enum AppIcon {
+    TabPlus,
+}
+
+impl gpui_kit::component::IconNamed for AppIcon {
+    fn path(self) -> SharedString {
+        match self {
+            Self::TabPlus => "icons/tab-plus.svg",
+        }
+        .into()
+    }
+}
+
+#[derive(Clone, Copy)]
 pub enum ProviderIcon {
     CodeBuddy,
     Claude,
