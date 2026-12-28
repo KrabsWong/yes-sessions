@@ -14,10 +14,11 @@ pub enum AppType {
     Codex,
     Antigravity,
     Cursor,
+    Pi,
 }
 
 impl AppType {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::CodeBuddy,
         Self::CodeBuddyCn,
         Self::WorkBuddy,
@@ -26,6 +27,7 @@ impl AppType {
         Self::Codex,
         Self::Antigravity,
         Self::Cursor,
+        Self::Pi,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -38,6 +40,7 @@ impl AppType {
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
             Self::Cursor => "cursor",
+            Self::Pi => "pi",
         }
     }
 
@@ -51,6 +54,7 @@ impl AppType {
             Self::Codex => "Codex CLI",
             Self::Antigravity => "Antigravity",
             Self::Cursor => "Cursor",
+            Self::Pi => "Pi",
         }
     }
 }
@@ -74,6 +78,7 @@ impl FromStr for AppType {
             "codex" => Ok(Self::Codex),
             "antigravity" => Ok(Self::Antigravity),
             "cursor" => Ok(Self::Cursor),
+            "pi" => Ok(Self::Pi),
             _ => Err(format!("unknown app type: {value}")),
         }
     }
@@ -393,8 +398,13 @@ mod tests {
             serde_json::to_string(&AppType::Cursor).unwrap(),
             "\"cursor\""
         );
-        assert_eq!(AppType::ALL.len(), 8);
+        assert_eq!(AppType::Pi.display_name(), "Pi");
+        assert_eq!(AppType::Pi.as_str(), "pi");
+        assert_eq!("pi".parse::<AppType>().unwrap(), AppType::Pi);
+        assert_eq!(serde_json::to_string(&AppType::Pi).unwrap(), "\"pi\"");
+        assert_eq!(AppType::ALL.len(), 9);
         assert!(AppType::ALL.contains(&AppType::Antigravity));
         assert!(AppType::ALL.contains(&AppType::Cursor));
+        assert!(AppType::ALL.contains(&AppType::Pi));
     }
 }

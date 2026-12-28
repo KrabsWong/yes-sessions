@@ -16,6 +16,7 @@ Yes Sessions reads local data under the current macOS user’s home directory. N
 | Codex CLI | `~/.codex/sessions/**/*.jsonl` and `~/.codex/session_index.jsonl` |
 | Antigravity | `~/.gemini/antigravity-cli/conversation_summaries.db` and `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/transcript_full.jsonl` (or `transcript.jsonl`) |
 | Cursor (including versions renamed to Grok Build) | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` (and `profiles/*/globalStorage/state.vscdb` when present), `~/.cursor/projects/*/agent-transcripts/*/*.jsonl`, `~/.grok/agent-host-daemon/projects/*/agent-transcripts/**/*.jsonl`, `~/.grok/agent-host-daemon/sessions/*/meta.json`, and `~/Library/Application Support/Cursor/logs/**/Cursor Structured Logs*.log` |
+| Pi | `~/.pi/agent/sessions/**/*.jsonl` (overridable with `PI_CODING_AGENT_SESSION_DIR` or `sessionDir` in `<agent dir>/settings.json`) |
 
 Session lists use lightweight reads (and CodeBuddy CLI additionally accelerates warm listings with a summary cache and two-phase loading). Cross-session search reads session metadata and message bodies within the selected tool’s scope, and may read tool content. Usage statistics scan local session records and save a rebuildable index cache. Supported OpenCode v1/v2 data (including `session_part` rows) is parsed with migrated sessions deduplicated.
 
@@ -32,6 +33,10 @@ The SQLite index is opened read-only. The list includes local sessions that are 
 ### Antigravity coverage
 
 `conversation_summaries.db` is opened read-only to list sessions and subagents. Opening a session reads its local transcript (`transcript_full.jsonl`, falling back to `transcript.jsonl`), media attachments, reasoning, tool calls/results, and token usage. Antigravity stores `input_tokens` as uncached input only; Yes Sessions adds `cache_read_tokens` (and cache writes when present) to report total input, so cache hit rate is calculated against the full prompt size. When a `run_command` tool call invokes `opencode run ...`, Yes Sessions queries `~/.local/share/opencode/opencode.db` read-only (if present) to link the matching OpenCode session for side-view inspection.
+
+### Pi coverage
+
+Pi sessions are read-only JSONL files under `~/.pi/agent/sessions/**/*.jsonl` (or the directory configured by `PI_CODING_AGENT_SESSION_DIR` or `sessionDir` in `~/.pi/agent/settings.json`). Session lists read bounded head and tail windows of each file; opening a session or searching reads the full transcript. Pi stores prompts, reasoning, tool calls and results, bash executions, compaction and branch summaries, custom messages, and token usage. Tree sessions use the active branch from the latest entry back through its parents. Pi records uncached input, so Yes Sessions adds cache reads and cache writes to report total input and calculate cache hit rate against the full prompt size. Pi sessions can be resumed in a terminal with `pi --session <id>`.
 
 ### Cursor coverage
 

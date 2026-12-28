@@ -110,6 +110,7 @@ fn resume_command(app_type: AppType, session_id: &str) -> io::Result<(&'static s
         AppType::CodeBuddy => ("codebuddy", vec![format!("--resume={session_id}")]),
         AppType::Codex => ("codex", vec!["resume".into(), session_id.into()]),
         AppType::Antigravity => ("agy", vec!["--conversation".into(), session_id.into()]),
+        AppType::Pi => ("pi", vec!["--session".into(), session_id.into()]),
     })
 }
 
@@ -246,6 +247,10 @@ mod tests {
         assert_eq!(
             resume_command(AppType::Antigravity, "abc").unwrap(),
             ("agy", vec!["--conversation".to_owned(), "abc".to_owned()])
+        );
+        assert_eq!(
+            resume_command(AppType::Pi, "abc").unwrap(),
+            ("pi", vec!["--session".to_owned(), "abc".to_owned()])
         );
     }
 }

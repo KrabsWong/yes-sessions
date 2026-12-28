@@ -16,6 +16,7 @@ Yes Sessions 读取当前 macOS 用户目录中的本地数据，不需要导入
 | Codex CLI | `~/.codex/sessions/**/*.jsonl` 与 `~/.codex/session_index.jsonl` |
 | Antigravity | `~/.gemini/antigravity-cli/conversation_summaries.db` 与 `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/transcript_full.jsonl`（回退 `transcript.jsonl`） |
 | Cursor（含更名为 Grok Build 的版本） | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb`（如有 `profiles/*/globalStorage/state.vscdb` 也会读取）、`~/.cursor/projects/*/agent-transcripts/*/*.jsonl`、`~/.grok/agent-host-daemon/projects/*/agent-transcripts/**/*.jsonl`、`~/.grok/agent-host-daemon/sessions/*/meta.json` 与 `~/Library/Application Support/Cursor/logs/**/Cursor Structured Logs*.log` |
+| Pi | `~/.pi/agent/sessions/**/*.jsonl`（可通过 `PI_CODING_AGENT_SESSION_DIR` 或 `<agent dir>/settings.json` 的 `sessionDir` 覆盖） |
 
 列表采用轻量读取（CodeBuddy CLI 还结合摘要缓存和两阶段加载加速首次显示）；打开详情时才加载完整消息。跨会话搜索会读取所选工具范围内的会话信息与消息正文，也可能读取工具内容。用量统计会扫描本地会话记录，并保存可重建的索引缓存。OpenCode 同时解析受支持的 v1/v2 数据（含 `session_part` 表）并对迁移记录去重。
 
@@ -32,6 +33,10 @@ IDE 注入的环境与规则默认折叠，原始消息仍可复制。这只是�
 ### Antigravity 的范围
 
 以只读方式打开 `conversation_summaries.db` 列出主会话与子代理。查看详情时按需读取本地 `transcript_full.jsonl`（回退 `transcript.jsonl`），解析媒体附件、思考过程、工具调用与结果及 Token 用量。Antigravity 的 `input_tokens` 只记录未命中缓存的输入，Yes Sessions 会加上 `cache_read_tokens`（以及存在时的缓存写入）作为完整输入量，因此缓存命中率按完整提示词规模计算。当 `run_command` 调用包含 `opencode run ...` 时，会在 `~/.local/share/opencode/opencode.db` 存在的情况下只读查询并关联对应 OpenCode 会话，以便在旁窗口中查看。
+
+### Pi 的范围
+
+Pi 会话以只读方式读取 `~/.pi/agent/sessions/**/*.jsonl`（或由 `PI_CODING_AGENT_SESSION_DIR`、`~/.pi/agent/settings.json` 的 `sessionDir` 指定的目录）。会话列表只读取文件首尾的有限窗口，打开详情或搜索时才读取完整记录。Pi 记录了提问、思考、工具调用与结果、Bash 执行、上下文压缩与分支摘要、自定义消息及 Token 用量。树状会话从最后一个条目沿父级回溯当前活动分支。Pi 的输入仅记录未命中缓存的部分，Yes Sessions 会加上缓存读取与缓存写入作为完整输入量，因此缓存命中率按完整提示词规模计算。Pi 会话可在终端通过 `pi --session <id>` 恢复。
 
 ### Cursor 的范围
 

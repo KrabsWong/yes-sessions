@@ -5,6 +5,7 @@ mod codebuddy_cn;
 mod codex;
 mod cursor;
 mod opencode;
+mod pi;
 mod workbuddy;
 
 use std::{collections::HashMap, sync::Arc};
@@ -20,6 +21,7 @@ pub use codebuddy_cn::CodeBuddyCnProvider;
 pub use codex::CodexProvider;
 pub use cursor::CursorProvider;
 pub use opencode::OpenCodeProvider;
+pub use pi::PiProvider;
 pub use workbuddy::WorkBuddyProvider;
 
 pub trait SessionProvider: Send + Sync {
@@ -165,6 +167,7 @@ impl ProviderRegistry {
         registry.register(Arc::new(CodexProvider::default()));
         registry.register(Arc::new(AntigravityProvider::default()));
         registry.register(Arc::new(CursorProvider::default()));
+        registry.register(Arc::new(PiProvider::default()));
         registry
     }
 
@@ -227,6 +230,15 @@ mod search_tests {
                 vec![
                     json!({"type":"session_meta","payload":{"id":id,"cwd":"/tmp/work"}}),
                     json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"needle"}]}}),
+                ],
+            ),
+            (
+                Box::new(PiProvider::with_sessions_dir(base.join("pi"))),
+                base.join("pi/--tmp-work--")
+                    .join(format!("2026-09-09T00-00-00_{id}.jsonl")),
+                vec![
+                    json!({"type":"session","id":id,"cwd":"/tmp/work"}),
+                    json!({"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":[{"type":"text","text":"needle"}]}}),
                 ],
             ),
         ];

@@ -4,7 +4,7 @@
 
 English · [中文](README.zh.md)
 
-Yes Sessions brings local history from CodeBuddy CLI, CodeBuddy CN, WorkBuddy, Claude Code, OpenCode, Codex CLI, Antigravity, and Cursor into a native macOS workspace. Find earlier requests, inspect tool activity and token usage, preview workspace files and diffs, or jump back to the terminal without digging through log files.
+Yes Sessions brings local history from CodeBuddy CLI, CodeBuddy CN, WorkBuddy, Claude Code, OpenCode, Codex CLI, Antigravity, Cursor, and Pi into a native macOS workspace. Find earlier requests, inspect tool activity and token usage, preview workspace files and diffs, or jump back to the terminal without digging through log files.
 
 | Dark | Light |
 | :--- | :--- |
@@ -40,6 +40,7 @@ Track locally recorded usage across tools, projects, models, and sessions with *
 | Codex CLI | Yes | Yes (`codex`) |
 | Antigravity | Yes (with linked OpenCode side view) | Yes (`agy`) |
 | Cursor | Yes (IDE chats and agent transcripts) | No |
+| Pi | Yes (local JSONL sessions and tree branches) | Yes (`pi`) |
 
 Displayed details depend on what the source tool saved locally. Yes Sessions does not reconstruct missing messages or provide model services; resuming a session requires the corresponding CLI to be installed and configured.
 
