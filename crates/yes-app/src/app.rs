@@ -4,6 +4,8 @@ use agent_search::{AgentSearch, AgentSearchLanding};
 #[path = "session_search.rs"]
 mod session_search;
 use session_search::SessionSearch;
+#[path = "tabs.rs"]
+mod tabs;
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -11,6 +13,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
+use tabs::InactiveTabState;
 
 use chrono::{Local, TimeZone as _};
 use gpui_kit::base::{Button as BaseButton, Selectable as _, StyledExt};
@@ -293,6 +296,46 @@ fn mermaid_sources_changed(
     before != after
 }
 
+fn tab_session_title(
+    detail: Option<&SessionDetail>,
+    sessions: &[Session],
+    selected_session_id: Option<&str>,
+) -> String {
+    if let Some(detail) = detail {
+        let session = &detail.session;
+        return if session.first_message.is_empty() {
+            session.file_name.clone()
+        } else {
+            session.first_message.clone()
+        };
+    }
+    if let Some(id) = selected_session_id {
+        if let Some(session) = sessions
+            .iter()
+            .find(|session| session.id == id || session.uuid.as_deref() == Some(id))
+        {
+            return if session.first_message.is_empty() {
+                session.file_name.clone()
+            } else {
+                session.first_message.clone()
+            };
+        }
+        return id.to_owned();
+    }
+    String::new()
+}
+
+fn hide_only_mermaid_views(views: &HashMap<(usize, usize), Entity<MermaidDiagram>>, cx: &mut App) {
+    for diagram in views.values() {
+        MermaidDiagram::hide(diagram, cx);
+    }
+}
+
+fn hide_mermaid_views(views: &mut HashMap<(usize, usize), Entity<MermaidDiagram>>, cx: &mut App) {
+    hide_only_mermaid_views(views, cx);
+    views.clear();
+}
+
 fn update_conversation_scroll(
     state: &mut MessageScrollerState,
     previous_count: usize,
@@ -475,6 +518,7 @@ pub struct YesSessions {
     timeline_scroll: UniformListScrollHandle,
     conversation_cache: ConversationCache,
     conversation_state: Entity<MessageScrollerState>,
+    scroll_subscription: Option<Subscription>,
     parent_conversations: Vec<ParentConversation>,
     unread_message_count: usize,
     loading_sessions: bool,
@@ -487,6 +531,11 @@ pub struct YesSessions {
     preview_icon_transition: Option<(Instant, f32)>,
     settings_open: bool,
     settings_tab: SettingsTab,
+    active_tab_id: u64,
+    next_tab_id: u64,
+    tab_order: Vec<u64>,
+    inactive_tabs: HashMap<u64, InactiveTabState>,
+    live_refresh_tick: u64,
     session_view_mode: SessionViewMode,
     collapsed_groups: HashSet<String>,
     group_visible_counts: HashMap<String, usize>,
@@ -543,8 +592,7 @@ impl YesSessions {
     ) -> Self {
         let settings_store = SettingsStore::new(SettingsStore::default_path());
         let settings = settings_store.load();
-        let selected_app =
-            companion_app.unwrap_or_else(|| settings.default_app.unwrap_or(AppType::CodeBuddy));
+        let selected_app = companion_app.unwrap_or_else(|| settings.effective_default_app());
         let terminal_info = terminal_info(settings.preferred_terminal);
         Self::configure_theme(settings.theme, window, cx);
         let mut this = Self {
@@ -581,6 +629,7 @@ impl YesSessions {
             timeline_scroll: UniformListScrollHandle::new(),
             conversation_cache: ConversationCache::default(),
             conversation_state: cx.new(|cx| MessageScrollerState::new(0, cx)),
+            scroll_subscription: None,
             parent_conversations: Vec::new(),
             unread_message_count: 0,
             loading_sessions: false,
@@ -593,6 +642,11 @@ impl YesSessions {
             preview_icon_transition: None,
             settings_open: false,
             settings_tab: SettingsTab::General,
+            active_tab_id: 1,
+            next_tab_id: 2,
+            tab_order: vec![1],
+            inactive_tabs: HashMap::new(),
+            live_refresh_tick: 0,
             session_view_mode: SessionViewMode::Date,
             collapsed_groups: HashSet::new(),
             group_visible_counts: HashMap::new(),
@@ -629,8 +683,12 @@ impl YesSessions {
                 && ThemeMode::from(window.appearance()) != cx.theme().mode
             {
                 Self::configure_theme(ThemePreference::System, window, cx);
-                this.mermaid_views.clear();
+                hide_mermaid_views(&mut this.mermaid_views, cx);
                 this.mermaid_prepared_for = Default::default();
+                for tab in this.inactive_tabs.values_mut() {
+                    hide_mermaid_views(&mut tab.mermaid_views, cx);
+                    tab.mermaid_prepared_for = Default::default();
+                }
                 cx.notify();
             }
         })
@@ -840,13 +898,16 @@ impl YesSessions {
         cx.notify();
     }
 
-    fn observe_conversation_scroll(&mut self, cx: &mut Context<Self>) {
+    fn scroll_subscription(
+        state: Entity<MessageScrollerState>,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
         let mut was_scrolled_up = false;
-        cx.observe(&self.conversation_state, move |this, state, cx| {
-            if state != this.conversation_state {
+        cx.observe(&state, move |this, observed, cx| {
+            if observed != this.conversation_state {
                 return;
             }
-            let state = state.read(cx);
+            let state = observed.read(cx);
             let scrolled_up = state.is_scrolled_up();
             let clear_unread = this.unread_message_count > 0 && state.is_following_tail();
             if clear_unread {
@@ -857,7 +918,13 @@ impl YesSessions {
                 cx.notify();
             }
         })
-        .detach();
+    }
+
+    fn observe_conversation_scroll(&mut self, cx: &mut Context<Self>) {
+        self.scroll_subscription = Some(Self::scroll_subscription(
+            self.conversation_state.clone(),
+            cx,
+        ));
     }
 
     pub fn configure_theme(preference: ThemePreference, window: &mut Window, cx: &mut App) {
@@ -1027,12 +1094,31 @@ impl YesSessions {
         if self.selected_app == AppType::OpenCode {
             self.load_sessions(cx);
         }
+        let inactive_ids = self
+            .tab_order
+            .iter()
+            .copied()
+            .filter(|id| *id != self.active_tab_id)
+            .collect::<Vec<_>>();
+        for tab_id in inactive_ids {
+            if self
+                .inactive_tabs
+                .get(&tab_id)
+                .is_some_and(|tab| tab.selected_app == AppType::OpenCode)
+            {
+                self.reload_inactive_tab_sessions(tab_id, cx);
+            }
+        }
     }
 
     fn apply_timeline_switcher_setting(&mut self, cx: &mut Context<Self>) {
         if !self.settings.enable_timeline_switcher {
             self.detail_view = SessionDetailView::Conversation;
             self.timeline_selected = None;
+            for tab in self.inactive_tabs.values_mut() {
+                tab.detail_view = SessionDetailView::Conversation;
+                tab.timeline_selected = None;
+            }
         }
         cx.notify();
     }
@@ -1046,6 +1132,7 @@ impl YesSessions {
         self.sessions_generation += 1;
         self.detail_generation += 1;
         let generation = self.sessions_generation;
+        let tab_id = self.active_tab_id;
         self.loading_sessions = true;
         self.refreshing_sessions = false;
         self.loading_detail = false;
@@ -1059,7 +1146,7 @@ impl YesSessions {
         self.preview_subscription = None;
         self.preview_open = false;
         self.preview_icon_transition = None;
-        self.mermaid_views.clear();
+        hide_mermaid_views(&mut self.mermaid_views, cx);
         self.mermaid_prepared_for = Default::default();
         self.selected_session_id = None;
         self.conversation_state
@@ -1082,35 +1169,150 @@ impl YesSessions {
             let (result, needs_full_refresh) = task.await;
             let Some(this) = this.upgrade() else { return };
             this.update(cx, |this, cx| {
-                if this.sessions_generation != generation {
-                    return;
-                }
-                this.loading_sessions = false;
-                match result {
-                    Ok(sessions) => {
-                        this.sessions = Arc::new(sessions);
-                        if this.agent_search.input.is_some() {
-                            this.sync_agent_search_directories();
-                        }
-                        if let Some((app, id)) = this.dashboard_session.take()
-                            && app == this.selected_app
-                        {
-                            this.select_session(id, cx);
-                        } else if let Some(first) = this
-                            .sessions
-                            .iter()
-                            .find(|session| session.kind == yes_core::model::SessionKind::Main)
-                            .cloned()
-                        {
-                            this.select_session(first.id, cx);
-                        }
-                        if needs_full_refresh {
-                            this.refresh_sessions(cx);
-                        }
+                this.handle_sessions_result(tab_id, generation, result, needs_full_refresh, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn handle_sessions_result(
+        &mut self,
+        tab_id: u64,
+        generation: u64,
+        result: Result<Vec<Session>, String>,
+        needs_full_refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_tab_id == tab_id {
+            if self.sessions_generation != generation {
+                return;
+            }
+            self.loading_sessions = false;
+            match result {
+                Ok(sessions) => {
+                    self.sessions = Arc::new(sessions);
+                    if self.agent_search.input.is_some() {
+                        self.sync_agent_search_directories();
                     }
-                    Err(error) => this.error = Some(error),
+                    if let Some((app, id)) = self.dashboard_session.take()
+                        && app == self.selected_app
+                    {
+                        self.select_session(id, cx);
+                    } else if let Some(first) = self
+                        .sessions
+                        .iter()
+                        .find(|session| session.kind == yes_core::model::SessionKind::Main)
+                        .cloned()
+                    {
+                        self.select_session(first.id, cx);
+                    }
+                    if needs_full_refresh {
+                        self.refresh_sessions(cx);
+                    }
                 }
-                cx.notify();
+                Err(error) => self.error = Some(error),
+            }
+            cx.notify();
+            return;
+        }
+        let Some(tab) = self.inactive_tabs.get_mut(&tab_id) else {
+            return;
+        };
+        if tab.sessions_generation != generation {
+            return;
+        }
+        tab.loading_sessions = false;
+        let mut refresh = false;
+        match result {
+            Ok(sessions) => {
+                tab.sessions = Arc::new(sessions);
+                tab.selected_session_id = None;
+                tab.detail = None;
+                tab.detail_generation += 1;
+                tab.detail_source_signature = None;
+                tab.conversation_cache = ConversationCache::default();
+                tab.parent_conversations.clear();
+                tab.navigator_active_message = None;
+                tab.timeline = None;
+                tab.timeline_source = None;
+                tab.timeline_children.clear();
+                tab.timeline_children_signature = None;
+                tab.timeline_children_loaded = false;
+                tab.timeline_loading = false;
+                tab.unread_message_count = 0;
+                tab.agent_search = AgentSearch::default();
+                tab.agent_search_landing = None;
+                tab.session_search = SessionSearch::default();
+                tab.conversation_state
+                    .update(cx, |state, cx| state.reset(0, cx));
+                hide_mermaid_views(&mut tab.mermaid_views, cx);
+                tab.mermaid_prepared_for = Default::default();
+                refresh = needs_full_refresh;
+            }
+            Err(error) => tab.error = Some(error),
+        }
+        cx.notify();
+        if refresh {
+            self.refresh_inactive_sessions(tab_id, cx);
+        }
+    }
+
+    fn reload_inactive_tab_sessions(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(tab) = self.inactive_tabs.get_mut(&tab_id) else {
+            return;
+        };
+        let app = tab.selected_app;
+        tab.agent_search = AgentSearch::default();
+        tab.agent_search_landing = None;
+        tab.session_search = SessionSearch::default();
+        tab.parent_conversations.clear();
+        tab.unread_message_count = 0;
+        tab.sessions_generation += 1;
+        tab.detail_generation += 1;
+        let generation = tab.sessions_generation;
+        tab.loading_sessions = true;
+        tab.refreshing_sessions = false;
+        tab.loading_detail = false;
+        tab.refreshing_detail = false;
+        tab.detail_source_signature = None;
+        tab.error = None;
+        tab.sessions = Arc::new(Vec::new());
+        tab.detail = None;
+        tab.selected_session_id = None;
+        tab.conversation_cache = ConversationCache::default();
+        tab.workspace_preview = None;
+        tab.preview_subscription = None;
+        tab.preview_open = false;
+        tab.preview_icon_transition = None;
+        tab.timeline = None;
+        tab.timeline_source = None;
+        tab.timeline_children.clear();
+        tab.timeline_children_signature = None;
+        tab.timeline_children_loaded = false;
+        tab.timeline_loading = false;
+        hide_mermaid_views(&mut tab.mermaid_views, cx);
+        tab.mermaid_prepared_for = Default::default();
+        tab.conversation_state
+            .update(cx, |state, cx| state.reset(0, cx));
+        let Some(provider) = self.registry.get(app) else {
+            return;
+        };
+        let task = cx.background_executor().spawn(async move {
+            if let Ok(Some(fast)) = provider.fast_sessions()
+                && !fast.is_empty()
+            {
+                return (Ok(fast), true);
+            }
+            (
+                provider.sessions().map_err(|error| error.to_string()),
+                false,
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, needs_full_refresh) = task.await;
+            let Some(this) = this.upgrade() else { return };
+            this.update(cx, |this, cx| {
+                this.handle_sessions_result(tab_id, generation, result, needs_full_refresh, cx);
             });
         })
         .detach();
@@ -1125,44 +1327,391 @@ impl YesSessions {
         };
         self.refreshing_sessions = true;
         let generation = self.sessions_generation;
+        let tab_id = self.active_tab_id;
+        self.spawn_sessions_refresh(tab_id, generation, provider, cx);
+    }
+
+    fn spawn_sessions_refresh(
+        &mut self,
+        tab_id: u64,
+        generation: u64,
+        provider: Arc<dyn SessionProvider>,
+        cx: &mut Context<Self>,
+    ) {
         let task = cx
             .background_executor()
             .spawn(async move { provider.sessions() });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                // A provider switch invalidates all requests for the previous list.
-                if this.sessions_generation != generation {
-                    return;
-                }
-                this.refreshing_sessions = false;
-                let Ok(sessions) = result else { return };
-                let selection = selection_after_refresh(
-                    &this.sessions,
-                    &sessions,
-                    this.selected_session_id.as_deref(),
-                );
-                let changed = this.sessions.as_ref() != &sessions;
-                if changed {
-                    this.sessions = Arc::new(sessions);
-                    this.sync_agent_search_directories();
-                }
-                if selection != this.selected_session_id {
-                    if let Some(id) = selection {
-                        this.select_session(id, cx);
-                    } else {
-                        this.reset_detail(cx);
-                    }
-                    cx.notify();
-                } else if changed {
-                    cx.notify();
-                }
+                this.handle_sessions_refresh_result(tab_id, generation, result, cx);
             });
         })
         .detach();
     }
 
+    fn refresh_inactive_sessions(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(tab) = self.inactive_tabs.get_mut(&tab_id) else {
+            return;
+        };
+        if tab.loading_sessions || tab.refreshing_sessions {
+            return;
+        }
+        let app = tab.selected_app;
+        let generation = tab.sessions_generation;
+        let Some(provider) = self.registry.get(app) else {
+            return;
+        };
+        if let Some(tab) = self.inactive_tabs.get_mut(&tab_id) {
+            tab.refreshing_sessions = true;
+        }
+        self.spawn_sessions_refresh(tab_id, generation, provider, cx);
+    }
+
+    fn handle_sessions_refresh_result(
+        &mut self,
+        tab_id: u64,
+        generation: u64,
+        result: anyhow::Result<Vec<Session>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_tab_id == tab_id {
+            if self.sessions_generation != generation {
+                return;
+            }
+            self.refreshing_sessions = false;
+            let Ok(sessions) = result else { return };
+            let selection = selection_after_refresh(
+                self.sessions.as_slice(),
+                &sessions,
+                self.selected_session_id.as_deref(),
+            );
+            let changed = self.sessions.as_slice() != sessions.as_slice();
+            if changed {
+                self.sessions = Arc::new(sessions);
+                self.sync_agent_search_directories();
+            }
+            if selection != self.selected_session_id {
+                if let Some(id) = selection {
+                    self.select_session(id, cx);
+                } else {
+                    self.reset_detail(cx);
+                }
+                cx.notify();
+            } else if changed {
+                cx.notify();
+            }
+            return;
+        }
+        let Some(tab) = self.inactive_tabs.get_mut(&tab_id) else {
+            return;
+        };
+        if tab.sessions_generation != generation {
+            return;
+        }
+        tab.refreshing_sessions = false;
+        let Ok(sessions) = result else { return };
+        let selection = selection_after_refresh(
+            tab.sessions.as_slice(),
+            &sessions,
+            tab.selected_session_id.as_deref(),
+        );
+        let changed = tab.sessions.as_slice() != sessions.as_slice();
+        if changed {
+            tab.sessions = Arc::new(sessions);
+        }
+        if selection != tab.selected_session_id {
+            tab.selected_session_id = selection;
+            tab.detail = None;
+            tab.detail_generation += 1;
+            tab.detail_source_signature = None;
+            tab.conversation_cache = ConversationCache::default();
+            tab.parent_conversations.clear();
+            tab.timeline = None;
+            tab.timeline_source = None;
+            tab.timeline_children.clear();
+            tab.timeline_children_signature = None;
+            tab.timeline_children_loaded = false;
+            tab.timeline_loading = false;
+            tab.unread_message_count = 0;
+            hide_mermaid_views(&mut tab.mermaid_views, cx);
+            tab.mermaid_prepared_for = Default::default();
+            cx.notify();
+        } else if changed {
+            cx.notify();
+        }
+    }
+
+    fn refresh_inactive_detail(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(tab) = self.inactive_tabs.get_mut(&tab_id) else {
+            return;
+        };
+        if tab.loading_detail || tab.refreshing_detail {
+            return;
+        }
+        let Some(session_id) = tab.selected_session_id.clone() else {
+            return;
+        };
+        let current_signature = tab
+            .sessions
+            .iter()
+            .find(|session| {
+                session.id == session_id || session.uuid.as_deref() == Some(&session_id)
+            })
+            .and_then(|session| subtree_source_signature(session, &tab.sessions));
+        let pending_plan = tab.selected_app == AppType::CodeBuddy
+            && tab.detail.as_ref().is_some_and(|detail| {
+                detail.messages.iter().any(|message| {
+                    message
+                        .metadata
+                        .get("codebuddyPendingPlan")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                })
+            });
+        let has_unlisted_children = tab.detail.as_ref().is_some_and(|detail| {
+            detail
+                .messages
+                .iter()
+                .filter_map(|message| message.sub_agent_session_id.as_deref())
+                .any(|id| {
+                    !tab.sessions
+                        .iter()
+                        .any(|session| session.id == id || session.uuid.as_deref() == Some(id))
+                })
+        });
+        if !has_unlisted_children
+            && !pending_plan
+            && current_signature.is_some()
+            && current_signature == tab.detail_source_signature
+        {
+            return;
+        }
+        let app = tab.selected_app;
+        let Some(provider) = self.registry.get(app) else {
+            return;
+        };
+        tab.refreshing_detail = true;
+        let generation = tab.detail_generation;
+        let sessions = tab.sessions.clone();
+        let task = cx.background_executor().spawn(async move {
+            (
+                current_signature,
+                provider
+                    .session_detail_with_usage_from_sessions(&session_id, &sessions)
+                    .map_err(|error| error.to_string()),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let (source_signature, result) = task.await;
+            let Some(this) = this.upgrade() else { return };
+            this.update(cx, |this, cx| {
+                this.handle_inactive_detail_result(
+                    tab_id,
+                    generation,
+                    source_signature,
+                    result,
+                    false,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    fn handle_inactive_detail_result(
+        &mut self,
+        tab_id: u64,
+        generation: u64,
+        source_signature: Option<DetailSourceSignature>,
+        result: Result<Option<SessionDetail>, String>,
+        initial_load: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.inactive_tabs.get_mut(&tab_id) else {
+            return;
+        };
+        if tab.detail_generation != generation {
+            return;
+        }
+        if initial_load {
+            tab.loading_detail = false;
+        } else {
+            tab.refreshing_detail = false;
+        }
+        match result {
+            Ok(Some(detail)) => {
+                tab.detail_source_signature = source_signature;
+                let app = tab.selected_app;
+                let next_count = conversation_turn_count(&detail.messages, app);
+                if initial_load {
+                    tab.navigator_active_message =
+                        detail.messages.iter().position(is_navigable_user_message);
+                    tab.detail = Some(Arc::new(detail));
+                    tab.conversation_state.update(cx, |state, cx| {
+                        state.reset(next_count, cx);
+                        if next_count > 0 {
+                            let _ = state.scroll_to_item(0, cx);
+                        }
+                    });
+                } else if tab.detail.as_deref() != Some(&detail) {
+                    let previous_count = tab
+                        .detail
+                        .as_ref()
+                        .map(|detail| conversation_turn_count(&detail.messages, app))
+                        .unwrap_or_default();
+                    if tab.detail.as_ref().is_some_and(|previous| {
+                        mermaid_sources_changed(&previous.messages, &detail.messages)
+                    }) {
+                        hide_mermaid_views(&mut tab.mermaid_views, cx);
+                        tab.mermaid_prepared_for = Default::default();
+                    }
+                    tab.unread_message_count = unread_after_refresh(
+                        tab.unread_message_count,
+                        tab.detail
+                            .as_ref()
+                            .map_or(0, |detail| detail.messages.len()),
+                        detail.messages.len(),
+                        true,
+                    );
+                    tab.detail = Some(Arc::new(detail));
+                    tab.conversation_state.update(cx, |state, cx| {
+                        update_conversation_scroll(state, previous_count, next_count, cx);
+                    });
+                    tab.timeline = None;
+                    tab.timeline_source = None;
+                    tab.timeline_loading = false;
+                }
+            }
+            Ok(None) => {
+                if initial_load {
+                    tab.error = Some("Session was not found".into());
+                }
+            }
+            Err(error) => {
+                if initial_load {
+                    tab.error = Some(error);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn find_tab_by_app(&self, app_type: AppType) -> Option<u64> {
+        if self.selected_app == app_type {
+            return Some(self.active_tab_id);
+        }
+        self.inactive_tabs
+            .values()
+            .find(|tab| tab.selected_app == app_type)
+            .map(|tab| tab.id)
+    }
+
+    fn unopened_visible_apps(&self) -> Vec<AppType> {
+        self.settings
+            .visible_apps()
+            .into_iter()
+            .filter(|app_type| self.find_tab_by_app(*app_type).is_none())
+            .collect()
+    }
+
+    fn open_tab(&mut self, app_type: AppType, cx: &mut Context<Self>) {
+        if let Some(tab_id) = self.find_tab_by_app(app_type) {
+            self.switch_to_tab(tab_id, cx);
+            return;
+        }
+        let old_active_id = self.active_tab_id;
+        let tab_id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.wrapping_add(1);
+        hide_only_mermaid_views(&self.mermaid_views, cx);
+        let mut new_tab = InactiveTabState::fresh(tab_id, app_type, cx);
+        new_tab.scroll_subscription = Some(Self::scroll_subscription(
+            new_tab.conversation_state.clone(),
+            cx,
+        ));
+        self.swap_active_tab_state(&mut new_tab);
+        new_tab.id = old_active_id;
+        self.inactive_tabs.insert(old_active_id, new_tab);
+        self.active_tab_id = tab_id;
+        self.tab_order.push(tab_id);
+        self.dashboard_open = false;
+        self.load_sessions(cx);
+        cx.notify();
+    }
+
+    fn switch_to_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if tab_id == self.active_tab_id {
+            if self.dashboard_open {
+                self.dashboard_open = false;
+                cx.notify();
+            }
+            return;
+        }
+        let Some(mut target) = self.inactive_tabs.remove(&tab_id) else {
+            return;
+        };
+        let old_active_id = self.active_tab_id;
+        hide_only_mermaid_views(&self.mermaid_views, cx);
+        self.swap_active_tab_state(&mut target);
+        target.id = old_active_id;
+        self.inactive_tabs.insert(old_active_id, target);
+        self.active_tab_id = tab_id;
+        self.dashboard_open = false;
+        self.unread_message_count = 0;
+        if self.detail_view == SessionDetailView::Timeline {
+            self.ensure_timeline(cx);
+        }
+        cx.notify();
+    }
+
+    fn close_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if self.tab_order.len() <= 1 {
+            return;
+        }
+        let Some(position) = self.tab_order.iter().position(|id| *id == tab_id) else {
+            return;
+        };
+        let old_active_id = self.active_tab_id;
+        if tab_id == old_active_id {
+            let neighbor_id = if position > 0 {
+                self.tab_order[position - 1]
+            } else {
+                self.tab_order[position + 1]
+            };
+            let Some(mut next) = self.inactive_tabs.remove(&neighbor_id) else {
+                return;
+            };
+            hide_mermaid_views(&mut self.mermaid_views, cx);
+            self.swap_active_tab_state(&mut next);
+            next.id = old_active_id;
+            self.active_tab_id = neighbor_id;
+            self.tab_order.remove(position);
+            self.dashboard_open = false;
+            self.unread_message_count = 0;
+            if self.detail_view == SessionDetailView::Timeline {
+                self.ensure_timeline(cx);
+            }
+            drop(next);
+        } else {
+            if let Some(mut closed) = self.inactive_tabs.remove(&tab_id) {
+                hide_mermaid_views(&mut closed.mermaid_views, cx);
+                drop(closed);
+            }
+            self.tab_order.remove(position);
+        }
+        cx.notify();
+    }
+
     fn select_app(&mut self, app_type: AppType, cx: &mut Context<Self>) {
+        if let Some(tab_id) = self.find_tab_by_app(app_type) {
+            if tab_id != self.active_tab_id {
+                self.switch_to_tab(tab_id, cx);
+            } else if self.dashboard_open {
+                self.dashboard_open = false;
+                cx.notify();
+            }
+            return;
+        }
         if self.selected_app == app_type {
             return;
         }
@@ -1208,7 +1757,7 @@ impl YesSessions {
         self.navigator_start = None;
         self.navigator_motion = None;
         self.navigator_wheel = 0.;
-        self.mermaid_views.clear();
+        hide_mermaid_views(&mut self.mermaid_views, cx);
         self.mermaid_prepared_for = Default::default();
         self.conversation_state
             .update(cx, |state, cx| state.reset(0, cx));
@@ -1256,6 +1805,7 @@ impl YesSessions {
         self.selected_session_id = Some(session_id.clone());
         self.loading_detail = true;
         let generation = self.detail_generation;
+        let tab_id = self.active_tab_id;
         let Some(provider) = self.registry.get(self.selected_app) else {
             return;
         };
@@ -1279,6 +1829,17 @@ impl YesSessions {
             let (source_signature, result) = task.await;
             let Some(this) = this.upgrade() else { return };
             this.update(cx, |this, cx| {
+                if this.active_tab_id != tab_id {
+                    this.handle_inactive_detail_result(
+                        tab_id,
+                        generation,
+                        source_signature,
+                        result,
+                        true,
+                        cx,
+                    );
+                    return;
+                }
                 if this.detail_generation != generation {
                     return;
                 }
@@ -1358,6 +1919,7 @@ impl YesSessions {
         };
         self.refreshing_detail = true;
         let generation = self.detail_generation;
+        let tab_id = self.active_tab_id;
         let sessions = self.sessions.clone();
         let task = cx.background_executor().spawn(async move {
             (
@@ -1371,6 +1933,17 @@ impl YesSessions {
             let (source_signature, result) = task.await;
             let Some(this) = this.upgrade() else { return };
             this.update(cx, |this, cx| {
+                if this.active_tab_id != tab_id {
+                    this.handle_inactive_detail_result(
+                        tab_id,
+                        generation,
+                        source_signature,
+                        result,
+                        false,
+                        cx,
+                    );
+                    return;
+                }
                 if this.detail_generation != generation {
                     return;
                 }
@@ -1387,7 +1960,7 @@ impl YesSessions {
                         if this.detail.as_ref().is_some_and(|previous| {
                             mermaid_sources_changed(&previous.messages, &detail.messages)
                         }) {
-                            this.mermaid_views.clear();
+                            hide_mermaid_views(&mut this.mermaid_views, cx);
                             this.mermaid_prepared_for = Default::default();
                         }
                         this.unread_message_count = unread_after_refresh(
@@ -1462,6 +2035,7 @@ impl YesSessions {
         };
         self.timeline_loading = true;
         let generation = self.detail_generation;
+        let tab_id = self.active_tab_id;
         let sessions = self.sessions.clone();
         let cached_children = self.timeline_children.clone();
         let expected_root = detail.clone();
@@ -1484,6 +2058,38 @@ impl YesSessions {
             let (signature, children, timeline) = task.await;
             let Some(this) = this.upgrade() else { return };
             this.update(cx, |this, cx| {
+                if this.active_tab_id != tab_id {
+                    let Some(tab) = this.inactive_tabs.get_mut(&tab_id) else {
+                        return;
+                    };
+                    if tab.detail_generation != generation {
+                        return;
+                    }
+                    tab.timeline_loading = false;
+                    tab.timeline_children = children;
+                    tab.timeline_children_signature = signature;
+                    tab.timeline_children_loaded = true;
+                    let Some(detail) = tab.detail.clone() else {
+                        return;
+                    };
+                    if !Arc::ptr_eq(&detail, &expected_root) {
+                        tab.timeline = None;
+                        tab.timeline_source = None;
+                        cx.notify();
+                        return;
+                    }
+                    tab.timeline = Some(Arc::new(timeline));
+                    tab.timeline_source = Some(Arc::downgrade(&detail));
+                    if let Some(mut selection) = tab.timeline_selected.take()
+                        && let Some(timeline) = tab.timeline.as_ref()
+                        && let Some(step) = crate::timeline::resolve_step(timeline, &selection.path)
+                    {
+                        selection.step = step.selection_copy();
+                        tab.timeline_selected = Some(selection);
+                    }
+                    cx.notify();
+                    return;
+                }
                 if this.detail_generation != generation {
                     return;
                 }
@@ -1644,11 +2250,24 @@ impl YesSessions {
                 cx.background_executor().timer(Duration::from_secs(5)).await;
                 if this
                     .update(cx, |this, cx| {
+                        this.live_refresh_tick = this.live_refresh_tick.wrapping_add(1);
                         this.refresh_sessions(cx);
                         this.refresh_selected_detail(cx);
                         if this.preview_open {
                             if let Some(preview) = &this.workspace_preview {
                                 preview.update(cx, |preview, cx| preview.check_for_changes(cx));
+                            }
+                        }
+                        if this.live_refresh_tick % 5 == 0 {
+                            let inactive_ids = this
+                                .tab_order
+                                .iter()
+                                .copied()
+                                .filter(|tab_id| *tab_id != this.active_tab_id)
+                                .collect::<Vec<_>>();
+                            for tab_id in inactive_ids {
+                                this.refresh_inactive_sessions(tab_id, cx);
+                                this.refresh_inactive_detail(tab_id, cx);
                             }
                         }
                     })
@@ -1682,6 +2301,7 @@ impl YesSessions {
             self.selected_session_id = Some(saved.session_id);
             self.detail = Some(saved.detail);
             self.conversation_state = saved.scroll;
+            self.observe_conversation_scroll(cx);
             self.expanded_messages = saved.expanded_messages;
             self.user_context_expanded = saved.user_context_expanded;
             self.claude_xml_expanded = saved.claude_xml_expanded;
@@ -1786,6 +2406,66 @@ impl YesSessions {
         cx.notify();
     }
 
+    fn app_is_available(&self, app: AppType) -> bool {
+        self.registry
+            .get(app)
+            .is_some_and(|provider| provider.is_available())
+    }
+
+    fn commit_visibility_change(&mut self, cx: &mut Context<Self>) {
+        if self
+            .settings
+            .default_app
+            .is_some_and(|app| !self.settings.is_app_visible(app))
+        {
+            self.settings.default_app = Some(self.settings.effective_default_app());
+        }
+        self.save_settings();
+        if self.tab_order.len() <= 1 && !self.settings.is_app_visible(self.selected_app) {
+            let app = self.settings.effective_default_app();
+            self.select_app(app, cx);
+        }
+        cx.notify();
+    }
+
+    fn set_app_visibility(&mut self, app: AppType, visible: bool, cx: &mut Context<Self>) {
+        if visible {
+            self.settings.hidden_apps.retain(|hidden| *hidden != app);
+        } else {
+            if self.settings.is_app_visible(app) && self.settings.visible_apps().len() <= 1 {
+                cx.notify();
+                return;
+            }
+            if !self.settings.hidden_apps.contains(&app) {
+                self.settings.hidden_apps.push(app);
+            }
+        }
+        self.commit_visibility_change(cx);
+    }
+
+    fn toggle_app_visibility(&mut self, app: AppType, cx: &mut Context<Self>) {
+        let visible = self.settings.is_app_visible(app);
+        self.set_app_visibility(app, !visible, cx);
+    }
+
+    fn show_only_installed_apps(&mut self, cx: &mut Context<Self>) {
+        let unavailable = AppType::ALL
+            .into_iter()
+            .filter(|app| !self.app_is_available(*app))
+            .collect::<Vec<_>>();
+        if unavailable.len() == AppType::ALL.len() {
+            cx.notify();
+            return;
+        }
+        self.settings.hidden_apps = unavailable;
+        self.commit_visibility_change(cx);
+    }
+
+    fn show_all_apps(&mut self, cx: &mut Context<Self>) {
+        self.settings.hidden_apps.clear();
+        self.commit_visibility_change(cx);
+    }
+
     fn set_terminal(&mut self, terminal: PreferredTerminal, cx: &mut Context<Self>) {
         self.settings.preferred_terminal = terminal;
         self.save_settings();
@@ -1797,6 +2477,10 @@ impl YesSessions {
         self.save_settings();
         self.conversation_state
             .update(cx, |state, cx| state.remeasure(cx));
+        for tab in self.inactive_tabs.values() {
+            tab.conversation_state
+                .update(cx, |state, cx| state.remeasure(cx));
+        }
         cx.notify();
     }
 
@@ -1805,6 +2489,10 @@ impl YesSessions {
         self.save_settings();
         self.conversation_state
             .update(cx, |state, cx| state.remeasure(cx));
+        for tab in self.inactive_tabs.values() {
+            tab.conversation_state
+                .update(cx, |state, cx| state.remeasure(cx));
+        }
         cx.notify();
     }
 
@@ -1817,8 +2505,15 @@ impl YesSessions {
         if let Some(preview) = &self.workspace_preview {
             preview.update(cx, |preview, cx| preview.set_language(language, cx));
         }
-        self.mermaid_views.clear();
+        hide_mermaid_views(&mut self.mermaid_views, cx);
         self.mermaid_prepared_for = Default::default();
+        for tab in self.inactive_tabs.values_mut() {
+            if let Some(preview) = &tab.workspace_preview {
+                preview.update(cx, |preview, cx| preview.set_language(language, cx));
+            }
+            hide_mermaid_views(&mut tab.mermaid_views, cx);
+            tab.mermaid_prepared_for = Default::default();
+        }
         self.save_settings();
         cx.notify();
     }
@@ -1826,8 +2521,12 @@ impl YesSessions {
     fn set_theme(&mut self, theme: ThemePreference, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.theme = theme;
         Self::configure_theme(theme, window, cx);
-        self.mermaid_views.clear();
+        hide_mermaid_views(&mut self.mermaid_views, cx);
         self.mermaid_prepared_for = Default::default();
+        for tab in self.inactive_tabs.values_mut() {
+            hide_mermaid_views(&mut tab.mermaid_views, cx);
+            tab.mermaid_prepared_for = Default::default();
+        }
         self.save_settings();
         cx.notify();
     }
@@ -1858,7 +2557,7 @@ impl YesSessions {
         self.settings_open = false;
         self.agent_search = AgentSearch::default();
         self.session_search = SessionSearch::default();
-        self.mermaid_views.clear();
+        hide_mermaid_views(&mut self.mermaid_views, cx);
         self.mermaid_prepared_for = Default::default();
         if self.dashboard.is_none() {
             let registry = self.registry.clone();
@@ -1869,10 +2568,18 @@ impl YesSessions {
                 match event {
                     crate::dashboard::DashboardEvent::Close => this.dashboard_open = false,
                     crate::dashboard::DashboardEvent::OpenSession(app, id) => {
-                        this.dashboard_open = false;
-                        if this.selected_app == *app && !this.loading_sessions {
-                            this.select_session(id.clone(), cx);
+                        if let Some(tab_id) = this.find_tab_by_app(*app) {
+                            this.dashboard_open = false;
+                            if tab_id != this.active_tab_id {
+                                this.switch_to_tab(tab_id, cx);
+                            }
+                            if this.loading_sessions {
+                                this.dashboard_session = Some((*app, id.clone()));
+                            } else {
+                                this.select_session(id.clone(), cx);
+                            }
                         } else {
+                            this.dashboard_open = false;
                             this.dashboard_session = Some((*app, id.clone()));
                             this.select_app(*app, cx);
                         }
@@ -1940,6 +2647,7 @@ impl YesSessions {
                     .gap_3()
                     .child(
                         Button::new("toggle-sidebar")
+                            .debug_selector(|| "toggle-sidebar".into())
                             .ghost()
                             .compact()
                             .size(px(32.))
@@ -1970,21 +2678,26 @@ impl YesSessions {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(tr(language, "app.title")),
                     )
-                    .when(self.settings.sidebar_collapsed, |view| {
-                        view.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_size(px(14.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child("-")
-                                .child(
-                                    Icon::new(ProviderIcon::from(self.selected_app)).size(px(18.)),
-                                )
-                                .child(self.selected_app.display_name()),
-                        )
-                    }),
+                    .when(
+                        self.settings.sidebar_collapsed && self.tab_order.len() <= 1,
+                        |view| {
+                            view.child(
+                                div()
+                                    .debug_selector(|| "collapsed-agent-label".into())
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_size(px(14.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("-")
+                                    .child(
+                                        Icon::new(ProviderIcon::from(self.selected_app))
+                                            .size(px(18.)),
+                                    )
+                                    .child(self.selected_app.display_name()),
+                            )
+                        },
+                    ),
             )
             .child(
                 div()
@@ -2043,9 +2756,196 @@ impl YesSessions {
             )
     }
 
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.companion_mode || self.tab_order.len() < 2 {
+            return Empty.into_any_element();
+        }
+        let language = self.settings.language;
+        let mut tabs = Vec::new();
+        for tab_id in &self.tab_order {
+            let Some((app_type, unread, title)) = (if *tab_id == self.active_tab_id {
+                Some((
+                    self.selected_app,
+                    self.unread_message_count,
+                    tab_session_title(
+                        self.detail.as_deref(),
+                        &self.sessions,
+                        self.selected_session_id.as_deref(),
+                    ),
+                ))
+            } else {
+                self.inactive_tabs.get(tab_id).map(|tab| {
+                    (
+                        tab.selected_app,
+                        tab.unread_message_count,
+                        tab_session_title(
+                            tab.detail.as_deref(),
+                            &tab.sessions,
+                            tab.selected_session_id.as_deref(),
+                        ),
+                    )
+                })
+            }) else {
+                continue;
+            };
+            let tab_id = *tab_id;
+            let active = tab_id == self.active_tab_id && !self.dashboard_open;
+            let tooltip = if title.is_empty() {
+                app_type.display_name().to_string()
+            } else {
+                format!("{} · {}", app_type.display_name(), title)
+            };
+            let close_label = tr(language, "tabs.closeTab");
+            let tab_tooltip = tooltip.clone();
+            let tab = div()
+                .id(("agent-tab", tab_id))
+                .debug_selector(move || format!("agent-tab-{}", app_type.as_str()).into())
+                .min_w_0()
+                .max_w(px(220.))
+                .h(px(26.))
+                .px_2()
+                .rounded_md()
+                .flex()
+                .items_center()
+                .gap_1()
+                .cursor_pointer()
+                .when(active, |view| {
+                    view.bg(cx.theme().sidebar_accent)
+                        .text_color(cx.theme().foreground)
+                })
+                .when(!active, |view| {
+                    view.text_color(cx.theme().muted_foreground)
+                        .hover(|style| style.bg(cx.theme().accent.opacity(0.35)))
+                })
+                .tooltip(move |window, cx| Tooltip::new(tab_tooltip.clone()).build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.switch_to_tab(tab_id, cx);
+                }))
+                .child(
+                    Icon::new(ProviderIcon::from(app_type))
+                        .size(px(14.))
+                        .flex_none(),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .when(active, |view| view.font_weight(FontWeight::MEDIUM))
+                        .child(app_type.display_name()),
+                )
+                .when(unread > 0, |view| {
+                    let label = if unread > 99 {
+                        "99+".to_string()
+                    } else {
+                        unread.to_string()
+                    };
+                    view.child(
+                        div()
+                            .flex_none()
+                            .min_w(px(16.))
+                            .h(px(16.))
+                            .px(px(4.))
+                            .rounded_full()
+                            .bg(cx.theme().primary)
+                            .text_color(cx.theme().primary_foreground)
+                            .text_size(px(10.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(label),
+                    )
+                })
+                .child(
+                    Button::new(("close-tab", tab_id))
+                        .debug_selector(move || format!("close-tab-{}", app_type.as_str()).into())
+                        .flex_none()
+                        .ghost()
+                        .compact()
+                        .size(px(20.))
+                        .icon(Icon::new(IconName::Close).size(px(12.)))
+                        .tooltip(close_label)
+                        .accessibility_label(close_label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(tab_id, cx);
+                        })),
+                );
+            tabs.push(tab.into_any_element());
+        }
+        let unopened = self.unopened_visible_apps();
+        let has_unopened = !unopened.is_empty();
+        let owner = cx.weak_entity();
+        let add_label = if has_unopened {
+            tr(language, "tabs.newTab")
+        } else {
+            tr(language, "tabs.allVisibleOpen")
+        };
+        let add_tab = Button::new("add-tab-button")
+            .debug_selector(|| "add-tab-button".into())
+            .flex_none()
+            .ghost()
+            .compact()
+            .size(px(26.))
+            .child(Icon::new(crate::app_assets::AppIcon::TabPlus).size(px(14.)))
+            .disabled(!has_unopened)
+            .tooltip(add_label)
+            .accessibility_label(add_label)
+            .dropdown_menu(move |menu, _, _| {
+                unopened
+                    .iter()
+                    .copied()
+                    .fold(menu.min_w(px(240.)), |menu, app_type| {
+                        let owner = owner.clone();
+                        menu.item(
+                            PopupMenuItem::element(move |_, _| {
+                                div()
+                                    .w_full()
+                                    .h(px(32.))
+                                    .px_2()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .rounded_md()
+                                    .text_size(px(14.))
+                                    .child(Icon::new(ProviderIcon::from(app_type)).size(px(16.)))
+                                    .child(app_type.display_name())
+                            })
+                            .on_click(move |_, _, cx| {
+                                let _ = owner.update(cx, |this, cx| this.open_tab(app_type, cx));
+                            }),
+                        )
+                    })
+            });
+        div()
+            .id("agent-tab-bar")
+            .debug_selector(|| "agent-tab-bar".into())
+            .h(px(34.))
+            .flex_none()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(cx.theme().border.opacity(0.5))
+            .bg(cx.theme().background)
+            .children(tabs)
+            .child(add_tab)
+            .into_any_element()
+    }
+
     fn render_provider_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let owner = cx.weak_entity();
         let selected_app = self.selected_app;
+        let visible_apps = self.settings.visible_apps();
+        let open_tab_apps = self
+            .inactive_tabs
+            .values()
+            .map(|tab| tab.selected_app)
+            .collect::<HashSet<_>>();
+        let language = self.settings.language;
         Button::new("provider-selector")
             .outline()
             .w_full()
@@ -2065,13 +2965,110 @@ impl YesSessions {
             )
             .dropdown_caret(true)
             .dropdown_menu(move |menu, _, _| {
-                AppType::ALL
-                    .into_iter()
-                    .fold(menu.min_w(px(288.)), |menu, app_type| {
+                let manage_owner = owner.clone();
+                let menu =
+                    visible_apps
+                        .iter()
+                        .copied()
+                        .fold(menu.min_w(px(288.)), |menu, app_type| {
+                            let owner = owner.clone();
+                            let selected = app_type == selected_app;
+                            let open_in_another_tab = open_tab_apps.contains(&app_type);
+                            menu.item(
+                                PopupMenuItem::element(move |_, cx| {
+                                    div()
+                                        .w_full()
+                                        .h(px(32.))
+                                        .px_2()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .rounded_md()
+                                        .when(selected, |view| {
+                                            view.bg(cx.theme().accent)
+                                                .text_color(cx.theme().accent_foreground)
+                                        })
+                                        .text_size(px(14.))
+                                        .child(if selected {
+                                            Icon::new(IconName::Check)
+                                                .size(px(16.))
+                                                .text_color(cx.theme().primary)
+                                                .into_any_element()
+                                        } else {
+                                            div().size(px(16.)).into_any_element()
+                                        })
+                                        .child(
+                                            Icon::new(ProviderIcon::from(app_type)).size(px(16.)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(app_type.display_name()),
+                                        )
+                                        .when(open_in_another_tab, |view| {
+                                            view.child(
+                                                div()
+                                                    .ml_auto()
+                                                    .flex_none()
+                                                    .rounded(px(4.))
+                                                    .bg(cx.theme().muted)
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .text_size(px(10.))
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(tr(language, "tabs.alreadyOpen")),
+                                            )
+                                        })
+                                })
+                                .on_click(move |_, _, cx| {
+                                    let _ =
+                                        owner.update(cx, |this, cx| this.select_app(app_type, cx));
+                                }),
+                            )
+                        });
+                menu.separator().item(
+                    PopupMenuItem::new(tr(language, "sessions.manageVisibleApps"))
+                        .icon(IconName::Settings)
+                        .on_click(move |_, _, cx| {
+                            let _ = manage_owner.update(cx, |this, cx| {
+                                this.settings_open = true;
+                                this.settings_tab = SettingsTab::General;
+                                cx.notify();
+                            });
+                        }),
+                )
+            })
+    }
+
+    fn render_open_new_tab_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let language = self.settings.language;
+        let unopened = self.unopened_visible_apps();
+        let has_unopened = !unopened.is_empty();
+        let owner = cx.weak_entity();
+        let tooltip = if has_unopened {
+            tr(language, "tabs.openInNewTab")
+        } else {
+            tr(language, "tabs.allVisibleOpen")
+        };
+        Button::new("open-new-tab")
+            .debug_selector(|| "open-new-tab".into())
+            .outline()
+            .compact()
+            .size(px(36.))
+            .child(Icon::new(crate::app_assets::AppIcon::TabPlus).size(px(16.)))
+            .disabled(!has_unopened)
+            .tooltip(tooltip)
+            .accessibility_label(tooltip)
+            .dropdown_menu(move |menu, _, _| {
+                unopened
+                    .iter()
+                    .copied()
+                    .fold(menu.min_w(px(240.)), |menu, app_type| {
                         let owner = owner.clone();
-                        let selected = app_type == selected_app;
                         menu.item(
-                            PopupMenuItem::element(move |_, cx| {
+                            PopupMenuItem::element(move |_, _| {
                                 div()
                                     .w_full()
                                     .h(px(32.))
@@ -2080,24 +3077,12 @@ impl YesSessions {
                                     .items_center()
                                     .gap_2()
                                     .rounded_md()
-                                    .when(selected, |view| {
-                                        view.bg(cx.theme().accent)
-                                            .text_color(cx.theme().accent_foreground)
-                                    })
                                     .text_size(px(14.))
-                                    .child(if selected {
-                                        Icon::new(IconName::Check)
-                                            .size(px(16.))
-                                            .text_color(cx.theme().primary)
-                                            .into_any_element()
-                                    } else {
-                                        div().size(px(16.)).into_any_element()
-                                    })
                                     .child(Icon::new(ProviderIcon::from(app_type)).size(px(16.)))
                                     .child(app_type.display_name())
                             })
                             .on_click(move |_, _, cx| {
-                                let _ = owner.update(cx, |this, cx| this.select_app(app_type, cx));
+                                let _ = owner.update(cx, |this, cx| this.open_tab(app_type, cx));
                             }),
                         )
                     })
@@ -2325,7 +3310,16 @@ impl YesSessions {
                     .border_b_1()
                     .border_color(cx.theme().sidebar_border.opacity(0.4))
                     .bg(cx.theme().background)
-                    .child(self.render_provider_selector(cx)),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.render_provider_selector(cx)),
+                    )
+                    .child(self.render_open_new_tab_button(cx)),
             )
             .child(
                 div()
@@ -4388,6 +5382,169 @@ impl YesSessions {
             .into_any_element()
     }
 
+    fn visible_apps_setting(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let language = self.settings.language;
+        let visible_count = self.settings.visible_apps().len();
+        div()
+            .id("visible-agents-section")
+            .debug_selector(|| "visible-agents-section".into())
+            .pt_5()
+            .border_t_1()
+            .border_color(cx.theme().border.opacity(0.6))
+            .v_flex()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(tr(language, "settings.visibleApps")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(tr(language, "settings.visibleAppsDescription")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .gap_2()
+                            .child(self.option_button(
+                                "visible-apps-only-installed",
+                                tr(language, "settings.visibleAppsOnlyInstalled"),
+                                false,
+                                |this, _, cx| this.show_only_installed_apps(cx),
+                                cx,
+                            ))
+                            .child(self.option_button(
+                                "visible-apps-show-all",
+                                tr(language, "settings.visibleAppsShowAll"),
+                                self.settings.hidden_apps.is_empty(),
+                                |this, _, cx| this.show_all_apps(cx),
+                                cx,
+                            )),
+                    ),
+            )
+            .child(
+                div().w_full().grid().grid_cols(2).gap_2().children(
+                    AppType::ALL
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, app_type)| {
+                            let visible = self.settings.is_app_visible(app_type);
+                            let available = self.app_is_available(app_type);
+                            let locked_off = visible && visible_count <= 1;
+                            let keep_one_tooltip = tr(language, "settings.visibleAppsKeepOne");
+                            Button::new(("visible-app", index))
+                                .debug_selector(move || {
+                                    format!("visible-app-{}", app_type.as_str()).into()
+                                })
+                                .accessibility_label(app_type.display_name())
+                                .ghost()
+                                .compact()
+                                .w_full()
+                                .h(px(42.))
+                                .px_2()
+                                .justify_start()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(if visible {
+                                    cx.theme().border
+                                } else {
+                                    cx.theme().border.opacity(0.45)
+                                })
+                                .disabled(locked_off)
+                                .when(locked_off, |button| button.tooltip(keep_one_tooltip))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_app_visibility(app_type, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(ProviderIcon::from(app_type)).size(px(16.)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(13.))
+                                                .text_color(if visible {
+                                                    cx.theme().foreground
+                                                } else {
+                                                    cx.theme().muted_foreground
+                                                })
+                                                .when(visible, |view| {
+                                                    view.font_weight(FontWeight::MEDIUM)
+                                                })
+                                                .child(app_type.display_name()),
+                                        )
+                                        .when(!available, |view| {
+                                            view.child(
+                                                div()
+                                                    .flex_none()
+                                                    .px_1()
+                                                    .py(px(1.))
+                                                    .rounded_sm()
+                                                    .border_1()
+                                                    .border_color(cx.theme().border)
+                                                    .text_size(px(10.))
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(tr(
+                                                        language,
+                                                        "settings.visibleAppsNotInstalled",
+                                                    )),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .flex_none()
+                                                .w(px(32.))
+                                                .h(px(18.))
+                                                .rounded_full()
+                                                .bg(if visible {
+                                                    cx.theme().primary
+                                                } else {
+                                                    cx.theme().muted
+                                                })
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(3.))
+                                                        .left(if visible {
+                                                            px(17.)
+                                                        } else {
+                                                            px(3.)
+                                                        })
+                                                        .size(px(12.))
+                                                        .rounded_full()
+                                                        .bg(gpui_kit::white()),
+                                                ),
+                                        ),
+                                )
+                        }),
+                ),
+            )
+    }
+
     fn option_button(
         &self,
         id: &'static str,
@@ -4442,24 +5599,19 @@ impl YesSessions {
     fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let language = self.settings.language;
         let tab = self.settings_tab;
+        let effective_default_app = self.settings.effective_default_app();
+        let visible_apps = self.settings.visible_apps();
         let default_owner = cx.weak_entity();
         let default_control = Button::new("default-provider")
             .outline()
             .compact()
             .w(px(220.))
             .h(px(32.))
-            .icon(ProviderIcon::from(
-                self.settings.default_app.unwrap_or(AppType::CodeBuddy),
-            ))
-            .label(
-                self.settings
-                    .default_app
-                    .unwrap_or(AppType::CodeBuddy)
-                    .display_name(),
-            )
+            .icon(ProviderIcon::from(effective_default_app))
+            .label(effective_default_app.display_name())
             .dropdown_caret(true)
             .dropdown_menu(move |menu, _, _| {
-                AppType::ALL.into_iter().fold(menu, |menu, app_type| {
+                visible_apps.iter().copied().fold(menu, |menu, app_type| {
                     let owner = default_owner.clone();
                     menu.item(
                         PopupMenuItem::new(app_type.display_name())
@@ -4871,6 +6023,7 @@ impl YesSessions {
                                         )
                                         .child(default_control),
                                 )
+                                .child(self.visible_apps_setting(cx))
                             })
                             .when(tab == SettingsTab::Experience, |view| {
                                 view.gap_5()
@@ -5541,6 +6694,9 @@ impl Render for YesSessions {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_header(window, cx))
+            .when(!self.companion_mode && self.tab_order.len() >= 2, |view| {
+                view.child(self.render_tab_bar(cx))
+            })
             .child(div().flex_1().min_h_0().flex().p_4().child({
                 if self.dashboard_open {
                     self.dashboard.as_ref().unwrap().clone().into_any_element()
@@ -7929,6 +9085,112 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    #[gpui_kit::test]
+    fn agent_visibility_toggle_and_default_fallback_persist(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{px, size};
+        use yes_core::SettingsStore as CoreSettingsStore;
+
+        let root = std::env::temp_dir().join(format!(
+            "yes-sessions-agent-visibility-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = CoreSettingsStore::new(root.join("settings.json"));
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(1200.), px(900.)), super::YesSessions::new);
+        let app = window.root(cx).unwrap();
+        app.update(cx, |app, cx| {
+            app.sessions_generation += 1;
+            app.loading_sessions = false;
+            app.settings_store = CoreSettingsStore::new(root.join("settings.json"));
+            app.settings = yes_core::AppSettings::default();
+            app.settings.default_app = Some(AppType::Claude);
+            app.selected_app = AppType::CodeBuddy;
+            app.settings_open = true;
+            app.settings_tab = super::SettingsTab::General;
+            cx.notify();
+        });
+        let mut visual = gpui_kit::VisualTestContext::from_window(*window, cx);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("visible-agents-section").is_some());
+        assert!(visual.debug_bounds("visible-app-claude").is_some());
+
+        app.update(cx, |app, cx| {
+            app.toggle_app_visibility(AppType::Claude, cx);
+        });
+        app.read_with(cx, |app, _| {
+            assert!(!app.settings.is_app_visible(AppType::Claude));
+            assert!(app.settings.hidden_apps.contains(&AppType::Claude));
+            assert_eq!(app.settings.default_app, Some(AppType::CodeBuddy));
+        });
+        let loaded = store.load();
+        assert_eq!(loaded.hidden_apps, vec![AppType::Claude]);
+        assert_eq!(loaded.default_app, Some(AppType::CodeBuddy));
+
+        app.update(cx, |app, cx| {
+            app.toggle_app_visibility(AppType::Claude, cx);
+        });
+        app.read_with(cx, |app, _| {
+            assert!(app.settings.is_app_visible(AppType::Claude));
+            assert!(app.settings.hidden_apps.is_empty());
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn agent_visibility_keeps_one_visible_and_show_all_restores(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{px, size};
+        use yes_core::SettingsStore as CoreSettingsStore;
+
+        let root = std::env::temp_dir().join(format!(
+            "yes-sessions-agent-visibility-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = CoreSettingsStore::new(root.join("settings.json"));
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(1200.), px(900.)), super::YesSessions::new);
+        let app = window.root(cx).unwrap();
+        let hidden = AppType::ALL
+            .into_iter()
+            .filter(|app| *app != AppType::CodeBuddy)
+            .collect::<Vec<_>>();
+        app.update(cx, |app, cx| {
+            app.sessions_generation += 1;
+            app.loading_sessions = false;
+            app.settings_store = CoreSettingsStore::new(root.join("settings.json"));
+            app.settings = yes_core::AppSettings::default();
+            app.settings.default_app = Some(AppType::CodeBuddy);
+            app.settings.hidden_apps = hidden.clone();
+            app.selected_app = AppType::CodeBuddy;
+            cx.notify();
+        });
+        app.update(cx, |app, cx| {
+            assert_eq!(app.settings.visible_apps(), vec![AppType::CodeBuddy]);
+            app.toggle_app_visibility(AppType::CodeBuddy, cx);
+        });
+        app.read_with(cx, |app, _| {
+            assert!(app.settings.is_app_visible(AppType::CodeBuddy));
+            assert_eq!(app.settings.hidden_apps, hidden);
+            assert_eq!(app.settings.default_app, Some(AppType::CodeBuddy));
+        });
+
+        app.update(cx, |app, cx| app.show_all_apps(cx));
+        app.read_with(cx, |app, _| {
+            assert!(app.settings.hidden_apps.is_empty());
+            assert_eq!(app.settings.visible_apps(), AppType::ALL.to_vec());
+            assert_eq!(app.settings.effective_default_app(), AppType::CodeBuddy);
+        });
+        assert!(store.load().hidden_apps.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn opencode_detail_signature_tracks_the_sqlite_wal() {
         let directory = std::env::temp_dir().join(format!(
@@ -7949,5 +9211,553 @@ mod tests {
         assert!(detail_source_signature(&item).unwrap().sqlite_wal.is_some());
 
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn tab_test_root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "yes-sessions-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn quiesce_session_loads(app: &mut super::YesSessions) {
+        app.sessions_generation = app.sessions_generation.wrapping_add(1);
+        app.detail_generation = app.detail_generation.wrapping_add(1);
+        app.loading_sessions = false;
+        app.loading_detail = false;
+        for tab in app.inactive_tabs.values_mut() {
+            tab.sessions_generation = tab.sessions_generation.wrapping_add(1);
+            tab.detail_generation = tab.detail_generation.wrapping_add(1);
+            tab.loading_sessions = false;
+            tab.loading_detail = false;
+        }
+    }
+
+    #[gpui_kit::test]
+    fn tab_bar_visibility_and_open_new_tab_button_disabling(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{px, size};
+        use yes_core::SettingsStore as CoreSettingsStore;
+
+        let root = tab_test_root("tab-bar-visibility");
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(1200.), px(900.)), super::YesSessions::new);
+        let app = window.root(cx).unwrap();
+        app.update(cx, |app, cx| {
+            let hidden = AppType::ALL
+                .into_iter()
+                .filter(|app| !matches!(app, AppType::Claude | AppType::CodeBuddy))
+                .collect::<Vec<_>>();
+            app.settings_store = CoreSettingsStore::new(root.join("settings.json"));
+            app.settings = yes_core::AppSettings::default();
+            app.settings.default_app = Some(AppType::Claude);
+            app.settings.hidden_apps = hidden;
+            app.selected_app = AppType::Claude;
+            quiesce_session_loads(app);
+            cx.notify();
+        });
+        let mut visual = gpui_kit::VisualTestContext::from_window(*window, cx);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("open-new-tab").is_some());
+        assert!(visual.debug_bounds("agent-tab-bar").is_none());
+        assert!(app.read_with(cx, |app, _| app.tab_order.len() == 1));
+
+        app.update(cx, |app, cx| {
+            app.open_tab(AppType::CodeBuddy, cx);
+            quiesce_session_loads(app);
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("agent-tab-bar").is_some());
+        assert!(visual.debug_bounds("agent-tab-claude").is_some());
+        assert!(visual.debug_bounds("agent-tab-codebuddy").is_some());
+        assert!(visual.debug_bounds("add-tab-button").is_some());
+        let open_button = visual.debug_bounds("open-new-tab").unwrap();
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.tab_order.len(), 2);
+            assert!(app.unopened_visible_apps().is_empty());
+        });
+
+        // Both visible agents are already open, so the Position B button is disabled.
+        visual.simulate_click(open_button.center(), Default::default());
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| assert_eq!(app.tab_order.len(), 2));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[gpui_kit::test]
+    fn tabs_enforce_one_tab_per_agent(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{px, size};
+        use yes_core::SettingsStore as CoreSettingsStore;
+
+        let root = tab_test_root("tabs-unique-agent");
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(1200.), px(900.)), super::YesSessions::new);
+        let app = window.root(cx).unwrap();
+        let first_tab_id = app.update(cx, |app, cx| {
+            app.settings_store = CoreSettingsStore::new(root.join("settings.json"));
+            app.settings = yes_core::AppSettings::default();
+            app.selected_app = AppType::Claude;
+            quiesce_session_loads(app);
+            let first_tab_id = app.active_tab_id;
+            app.open_tab(AppType::Claude, cx);
+            quiesce_session_loads(app);
+            assert_eq!(app.tab_order, vec![first_tab_id]);
+            assert_eq!(app.active_tab_id, first_tab_id);
+            assert_eq!(app.selected_app, AppType::Claude);
+
+            app.open_tab(AppType::CodeBuddy, cx);
+            quiesce_session_loads(app);
+            assert_eq!(app.tab_order.len(), 2);
+            let second_tab_id = app.active_tab_id;
+            assert_ne!(second_tab_id, first_tab_id);
+            assert_eq!(app.selected_app, AppType::CodeBuddy);
+            assert_eq!(app.find_tab_by_app(AppType::Claude), Some(first_tab_id));
+            assert_eq!(app.find_tab_by_app(AppType::CodeBuddy), Some(second_tab_id));
+
+            app.open_tab(AppType::Claude, cx);
+            quiesce_session_loads(app);
+            assert_eq!(app.tab_order.len(), 2);
+            assert_eq!(app.active_tab_id, first_tab_id);
+            assert_eq!(app.selected_app, AppType::Claude);
+
+            app.select_app(AppType::CodeBuddy, cx);
+            quiesce_session_loads(app);
+            assert_eq!(app.tab_order.len(), 2);
+            assert_eq!(app.active_tab_id, second_tab_id);
+            assert_eq!(app.selected_app, AppType::CodeBuddy);
+
+            app.select_app(AppType::Codex, cx);
+            quiesce_session_loads(app);
+            assert_eq!(app.tab_order.len(), 2);
+            assert_eq!(app.selected_app, AppType::Codex);
+            assert_eq!(app.find_tab_by_app(AppType::Codex), Some(second_tab_id));
+            assert!(app.find_tab_by_app(AppType::CodeBuddy).is_none());
+            let open_apps = app
+                .tab_order
+                .iter()
+                .map(|tab_id| {
+                    if *tab_id == app.active_tab_id {
+                        app.selected_app
+                    } else {
+                        app.inactive_tabs[tab_id].selected_app
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(open_apps, vec![AppType::Claude, AppType::Codex]);
+
+            app.open_tab(AppType::Codex, cx);
+            quiesce_session_loads(app);
+            assert_eq!(app.tab_order.len(), 2);
+            first_tab_id
+        });
+        assert_eq!(first_tab_id, 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[gpui_kit::test]
+    fn tabs_isolate_state_across_switches(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{px, size};
+        use std::collections::HashSet;
+        use yes_core::SettingsStore as CoreSettingsStore;
+
+        let root = tab_test_root("tabs-isolation");
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(1200.), px(900.)), super::YesSessions::new);
+        let app = window.root(cx).unwrap();
+        app.update(cx, |app, cx| {
+            app.settings_store = CoreSettingsStore::new(root.join("settings.json"));
+            app.settings = yes_core::AppSettings::default();
+            app.selected_app = AppType::Claude;
+            quiesce_session_loads(app);
+            let a_id = app.active_tab_id;
+            app.sessions = std::sync::Arc::new(vec![session("a", None)]);
+            app.selected_session_id = Some("a".into());
+            app.expanded_messages = HashSet::from([1]);
+            app.user_context_expanded = HashSet::from([2]);
+            app.claude_xml_expanded.insert((0, 1), true);
+            app.collapsed_groups.insert("a-group".into());
+            app.group_visible_counts.insert("a-group".into(), 4);
+            app.timeline_collapsed.insert("a-step".into());
+            app.session_view_mode = super::SessionViewMode::Directory;
+            app.detail_view = super::SessionDetailView::Timeline;
+            app.unread_message_count = 2;
+            app.stats_hovered = true;
+
+            app.open_tab(AppType::CodeBuddy, cx);
+            quiesce_session_loads(app);
+            let b_id = app.active_tab_id;
+            assert_eq!(app.tab_order, vec![a_id, b_id]);
+            assert!(app.sessions.is_empty());
+            assert!(app.selected_session_id.is_none());
+            assert!(app.expanded_messages.is_empty());
+            assert!(!app.stats_hovered);
+            assert_eq!(app.unread_message_count, 0);
+            assert_eq!(app.session_view_mode, super::SessionViewMode::Date);
+            assert_eq!(app.detail_view, super::SessionDetailView::Conversation);
+
+            app.sessions = std::sync::Arc::new(vec![session("b", None)]);
+            app.selected_session_id = Some("b".into());
+            app.expanded_messages = HashSet::from([3]);
+            app.user_context_expanded = HashSet::from([4]);
+            app.claude_xml_expanded.insert((2, 3), false);
+            app.collapsed_groups.insert("b-group".into());
+            app.group_visible_counts.insert("b-group".into(), 6);
+            app.timeline_collapsed.insert("b-step".into());
+            app.session_view_mode = super::SessionViewMode::Directory;
+            app.unread_message_count = 5;
+            app.stats_hovered = true;
+
+            app.switch_to_tab(a_id, cx);
+            assert_eq!(app.active_tab_id, a_id);
+            assert_eq!(app.selected_app, AppType::Claude);
+            assert_eq!(app.sessions[0].id, "a");
+            assert_eq!(app.selected_session_id.as_deref(), Some("a"));
+            assert_eq!(app.expanded_messages, HashSet::from([1]));
+            assert_eq!(app.user_context_expanded, HashSet::from([2]));
+            assert_eq!(app.claude_xml_expanded.get(&(0, 1)), Some(&true));
+            assert_eq!(app.collapsed_groups, HashSet::from(["a-group".into()]));
+            assert_eq!(app.group_visible_counts.get("a-group"), Some(&4));
+            assert_eq!(app.timeline_collapsed, HashSet::from(["a-step".into()]));
+            assert_eq!(app.session_view_mode, super::SessionViewMode::Directory);
+            assert_eq!(app.detail_view, super::SessionDetailView::Timeline);
+            assert_eq!(app.unread_message_count, 0);
+            assert!(app.stats_hovered);
+            let b_tab = app.inactive_tabs.get(&b_id).unwrap();
+            assert_eq!(b_tab.sessions[0].id, "b");
+            assert_eq!(b_tab.selected_session_id.as_deref(), Some("b"));
+            assert_eq!(b_tab.expanded_messages, HashSet::from([3]));
+            assert_eq!(b_tab.group_visible_counts.get("b-group"), Some(&6));
+            assert_eq!(b_tab.unread_message_count, 5);
+            assert!(b_tab.stats_hovered);
+
+            app.switch_to_tab(b_id, cx);
+            assert_eq!(app.active_tab_id, b_id);
+            assert_eq!(app.selected_app, AppType::CodeBuddy);
+            assert_eq!(app.sessions[0].id, "b");
+            assert_eq!(app.selected_session_id.as_deref(), Some("b"));
+            assert_eq!(app.expanded_messages, HashSet::from([3]));
+            assert_eq!(app.claude_xml_expanded.get(&(2, 3)), Some(&false));
+            assert!(app.stats_hovered);
+            let a_tab = app.inactive_tabs.get(&a_id).unwrap();
+            assert_eq!(a_tab.sessions[0].id, "a");
+            assert_eq!(a_tab.selected_session_id.as_deref(), Some("a"));
+            assert_eq!(a_tab.expanded_messages, HashSet::from([1]));
+            assert!(a_tab.stats_hovered);
+        });
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[gpui_kit::test]
+    fn closing_active_tab_selects_neighbor_and_hides_bar_at_one_tab(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{px, size};
+        use yes_core::SettingsStore as CoreSettingsStore;
+
+        let root = tab_test_root("tabs-close");
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(1200.), px(900.)), super::YesSessions::new);
+        let app = window.root(cx).unwrap();
+        app.update(cx, |app, cx| {
+            app.settings_store = CoreSettingsStore::new(root.join("settings.json"));
+            app.settings = yes_core::AppSettings::default();
+            app.selected_app = AppType::Claude;
+            quiesce_session_loads(app);
+            app.open_tab(AppType::CodeBuddy, cx);
+            quiesce_session_loads(app);
+            app.open_tab(AppType::Codex, cx);
+            quiesce_session_loads(app);
+        });
+        let mut visual = gpui_kit::VisualTestContext::from_window(*window, cx);
+        visual.run_until_parked();
+        let (a_id, b_id, c_id) = app.read_with(cx, |app, _| {
+            assert_eq!(app.tab_order.len(), 3);
+            assert_eq!(app.selected_app, AppType::Codex);
+            (app.tab_order[0], app.tab_order[1], app.tab_order[2])
+        });
+        assert!(visual.debug_bounds("agent-tab-bar").is_some());
+
+        let claude_tab = visual.debug_bounds("agent-tab-claude").unwrap();
+        visual.simulate_click(claude_tab.center(), Default::default());
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.active_tab_id, a_id);
+            assert_eq!(app.selected_app, AppType::Claude);
+        });
+
+        let codebuddy_tab = visual.debug_bounds("agent-tab-codebuddy").unwrap();
+        visual.simulate_click(codebuddy_tab.center(), Default::default());
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.active_tab_id, b_id);
+            assert_eq!(app.selected_app, AppType::CodeBuddy);
+        });
+
+        let close_codex = visual.debug_bounds("close-tab-codex").unwrap();
+        visual.simulate_click(close_codex.center(), Default::default());
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.tab_order, vec![a_id, b_id]);
+            assert_eq!(app.active_tab_id, b_id);
+            assert_eq!(app.selected_app, AppType::CodeBuddy);
+            assert!(!app.inactive_tabs.contains_key(&c_id));
+            assert!(!app.inactive_tabs.contains_key(&b_id));
+        });
+        assert!(visual.debug_bounds("agent-tab-bar").is_some());
+
+        let close_codebuddy = visual.debug_bounds("close-tab-codebuddy").unwrap();
+        visual.simulate_click(close_codebuddy.center(), Default::default());
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.tab_order, vec![a_id]);
+            assert_eq!(app.active_tab_id, a_id);
+            assert_eq!(app.selected_app, AppType::Claude);
+            assert!(app.inactive_tabs.is_empty());
+        });
+        assert!(visual.debug_bounds("agent-tab-bar").is_none());
+
+        app.update(cx, |app, cx| app.close_tab(a_id, cx));
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.tab_order, vec![a_id]);
+            assert_eq!(app.active_tab_id, a_id);
+        });
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[gpui_kit::test]
+    fn global_sidebar_collapse_persists_across_tabs(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{px, size};
+        use yes_core::SettingsStore as CoreSettingsStore;
+
+        let root = tab_test_root("tabs-sidebar-collapse");
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(1200.), px(900.)), super::YesSessions::new);
+        let app = window.root(cx).unwrap();
+        app.update(cx, |app, cx| {
+            app.settings_store = CoreSettingsStore::new(root.join("settings.json"));
+            app.settings = yes_core::AppSettings::default();
+            app.selected_app = AppType::Claude;
+            quiesce_session_loads(app);
+            app.open_tab(AppType::CodeBuddy, cx);
+            quiesce_session_loads(app);
+        });
+        let mut visual = gpui_kit::VisualTestContext::from_window(*window, cx);
+        visual.run_until_parked();
+        let (a_id, b_id) = app.read_with(cx, |app, _| (app.tab_order[0], app.tab_order[1]));
+        assert!(visual.debug_bounds("agent-tab-bar").is_some());
+        assert!(visual.debug_bounds("collapsed-agent-label").is_none());
+
+        let toggle = visual.debug_bounds("toggle-sidebar").unwrap();
+        visual.simulate_click(toggle.center(), Default::default());
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| assert!(app.settings.sidebar_collapsed));
+        assert!(visual.debug_bounds("agent-tab-bar").is_some());
+        assert!(visual.debug_bounds("collapsed-agent-label").is_none());
+
+        app.update(cx, |app, cx| app.switch_to_tab(a_id, cx));
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert!(app.settings.sidebar_collapsed);
+            assert_eq!(app.active_tab_id, a_id);
+            assert_eq!(app.selected_app, AppType::Claude);
+        });
+        assert!(visual.debug_bounds("agent-tab-bar").is_some());
+        assert!(visual.debug_bounds("collapsed-agent-label").is_none());
+
+        app.update(cx, |app, cx| app.close_tab(b_id, cx));
+        visual.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert!(app.settings.sidebar_collapsed);
+            assert_eq!(app.tab_order, vec![a_id]);
+        });
+        assert!(visual.debug_bounds("agent-tab-bar").is_none());
+        assert!(visual.debug_bounds("collapsed-agent-label").is_some());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[gpui_kit::test]
+    fn hiding_agent_keeps_multi_tab_workspaces_but_single_tab_falls_back(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{px, size};
+        use yes_core::SettingsStore as CoreSettingsStore;
+
+        let root = tab_test_root("tabs-visibility");
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(1200.), px(900.)), super::YesSessions::new);
+        let app = window.root(cx).unwrap();
+        app.update(cx, |app, cx| {
+            app.settings_store = CoreSettingsStore::new(root.join("settings.json"));
+            app.settings = yes_core::AppSettings::default();
+            app.settings.default_app = Some(AppType::CodeBuddy);
+            app.selected_app = AppType::Claude;
+            quiesce_session_loads(app);
+            app.open_tab(AppType::CodeBuddy, cx);
+            quiesce_session_loads(app);
+            let a_id = app.tab_order[0];
+            let b_id = app.tab_order[1];
+            app.switch_to_tab(a_id, cx);
+            quiesce_session_loads(app);
+            assert_eq!(app.selected_app, AppType::Claude);
+
+            app.set_app_visibility(AppType::Claude, false, cx);
+            quiesce_session_loads(app);
+            assert_eq!(app.tab_order, vec![a_id, b_id]);
+            assert_eq!(app.active_tab_id, a_id);
+            assert_eq!(app.selected_app, AppType::Claude);
+            assert_eq!(app.inactive_tabs[&b_id].selected_app, AppType::CodeBuddy);
+
+            app.show_all_apps(cx);
+            quiesce_session_loads(app);
+            app.close_tab(b_id, cx);
+            quiesce_session_loads(app);
+            assert_eq!(app.tab_order, vec![a_id]);
+            assert_eq!(app.selected_app, AppType::Claude);
+
+            app.set_app_visibility(AppType::Claude, false, cx);
+            quiesce_session_loads(app);
+            assert_eq!(app.tab_order, vec![a_id]);
+            assert_eq!(app.selected_app, AppType::CodeBuddy);
+            assert_eq!(app.inactive_tabs.len(), 0);
+        });
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[gpui_kit::test]
+    fn async_callbacks_route_to_inactive_tabs_and_ignore_closed_tabs(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{px, size};
+        use std::sync::Arc;
+        use yes_core::SettingsStore as CoreSettingsStore;
+
+        let root = tab_test_root("tabs-async-routing");
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(1000.), px(800.)), super::YesSessions::new);
+        let app = window.root(cx).unwrap();
+        app.update(cx, |app, cx| {
+            app.settings_store = CoreSettingsStore::new(root.join("settings.json"));
+            app.settings = yes_core::AppSettings::default();
+            app.selected_app = AppType::Claude;
+            quiesce_session_loads(app);
+            let active_id = app.active_tab_id;
+            app.sessions = Arc::new(vec![session("active-a", None)]);
+            app.selected_session_id = Some("active-a".into());
+            let active_sessions_generation = app.sessions_generation;
+
+            app.open_tab(AppType::CodeBuddy, cx);
+            quiesce_session_loads(app);
+            let closed_id = app.active_tab_id;
+            let closed_generation = app.sessions_generation;
+            app.close_tab(closed_id, cx);
+
+            // A late callback for the closed tab must be ignored.
+            app.handle_sessions_result(
+                closed_id,
+                closed_generation,
+                Ok(vec![session("ghost", None)]),
+                false,
+                cx,
+            );
+            assert_eq!(app.active_tab_id, active_id);
+            assert_eq!(app.sessions[0].id, "active-a");
+            assert!(!app.inactive_tabs.contains_key(&closed_id));
+
+            // Open a fresh tab, then switch back so it becomes inactive.
+            app.open_tab(AppType::CodeBuddy, cx);
+            quiesce_session_loads(app);
+            let inactive_id = app.active_tab_id;
+            app.switch_to_tab(active_id, cx);
+            let inactive_sessions_generation = app.inactive_tabs[&inactive_id].sessions_generation;
+            assert_eq!(app.active_tab_id, active_id);
+            assert_eq!(app.sessions[0].id, "active-a");
+            assert_eq!(app.selected_session_id.as_deref(), Some("active-a"));
+            assert!(app.detail.is_none());
+
+            app.inactive_tabs
+                .get_mut(&inactive_id)
+                .unwrap()
+                .loading_sessions = true;
+            app.handle_sessions_result(
+                inactive_id,
+                inactive_sessions_generation,
+                Ok(vec![session("inactive-b", None)]),
+                false,
+                cx,
+            );
+            assert_eq!(app.sessions[0].id, "active-a");
+            assert_eq!(app.selected_session_id.as_deref(), Some("active-a"));
+            assert!(app.detail.is_none());
+            {
+                let tab = app.inactive_tabs.get(&inactive_id).unwrap();
+                assert!(!tab.loading_sessions);
+                assert_eq!(tab.sessions[0].id, "inactive-b");
+            }
+
+            // A stale session-list result must not overwrite the inactive tab.
+            app.handle_sessions_result(
+                inactive_id,
+                inactive_sessions_generation.wrapping_sub(1),
+                Ok(vec![session("stale", None)]),
+                false,
+                cx,
+            );
+            assert_eq!(app.inactive_tabs[&inactive_id].sessions[0].id, "inactive-b");
+
+            let inactive_detail_generation = app.inactive_tabs[&inactive_id].detail_generation;
+            let inactive_tab = app.inactive_tabs.get_mut(&inactive_id).unwrap();
+            inactive_tab.loading_detail = true;
+            inactive_tab.selected_session_id = Some("inactive-b".into());
+            let detail = yes_core::SessionDetail {
+                subtree_usage: None,
+                session: session("inactive-b", None),
+                messages: Vec::new(),
+            };
+            app.handle_inactive_detail_result(
+                inactive_id,
+                inactive_detail_generation,
+                None,
+                Ok(Some(detail.clone())),
+                true,
+                cx,
+            );
+            let tab = app.inactive_tabs.get(&inactive_id).unwrap();
+            assert!(!tab.loading_detail);
+            assert_eq!(tab.detail.as_ref().unwrap().session.id, "inactive-b");
+            assert!(app.detail.is_none());
+            assert_eq!(app.sessions[0].id, "active-a");
+            assert_eq!(app.selected_session_id.as_deref(), Some("active-a"));
+            drop(detail);
+
+            // A stale detail callback must not replace the inactive tab detail.
+            app.handle_inactive_detail_result(
+                inactive_id,
+                inactive_detail_generation.wrapping_sub(1),
+                None,
+                Ok(Some(yes_core::SessionDetail {
+                    subtree_usage: None,
+                    session: session("stale-detail", None),
+                    messages: Vec::new(),
+                })),
+                true,
+                cx,
+            );
+            assert_eq!(
+                app.inactive_tabs[&inactive_id]
+                    .detail
+                    .as_ref()
+                    .unwrap()
+                    .session
+                    .id,
+                "inactive-b"
+            );
+            let _ = active_sessions_generation;
+            cx.notify();
+        });
+        let _ = fs::remove_dir_all(root);
     }
 }

@@ -686,6 +686,21 @@ pub fn tr(language: Language, key: &str) -> &'static str {
         (Language::Zh, "settings.layoutBubble") => "气泡",
         (Language::Zh, "settings.defaultApp") => "默认应用",
         (Language::Zh, "settings.defaultAppDescription") => "启动时默认展示的会话来源",
+        (Language::Zh, "settings.visibleApps") => "显示的 Agent",
+        (Language::Zh, "settings.visibleAppsDescription") => {
+            "选择在侧边栏下拉列表中展示的 Agent（至少保留一个）"
+        }
+        (Language::Zh, "settings.visibleAppsOnlyInstalled") => "仅显示已安装",
+        (Language::Zh, "settings.visibleAppsShowAll") => "全部显示",
+        (Language::Zh, "settings.visibleAppsNotInstalled") => "未安装",
+        (Language::Zh, "settings.visibleAppsKeepOne") => "至少需要保留一个可见 Agent",
+        (Language::Zh, "sessions.manageVisibleApps") => "管理显示的 Agent…",
+        (Language::Zh, "tabs.openInNewTab") => "以新标签页打开其他 Agent",
+        (Language::Zh, "tabs.openAgentInNewTab") => "在新标签页打开",
+        (Language::Zh, "tabs.allVisibleOpen") => "所有可见 Agent 均已打开",
+        (Language::Zh, "tabs.alreadyOpen") => "已打开",
+        (Language::Zh, "tabs.closeTab") => "关闭标签页",
+        (Language::Zh, "tabs.newTab") => "打开其他 Agent 标签页",
         (Language::Zh, "settings.showThinking") => "显示思考内容",
         (Language::Zh, "settings.showThinkingDescription") => "在回复中显示可折叠的思考过程",
         (Language::Zh, "settings.includeArchivedSessions") => "包含已归档会话",
@@ -837,6 +852,21 @@ pub fn tr(language: Language, key: &str) -> &'static str {
         (_, "settings.layoutBubble") => "Bubbles",
         (_, "settings.defaultApp") => "Default application",
         (_, "settings.defaultAppDescription") => "Session source shown when the app starts",
+        (_, "settings.visibleApps") => "Visible agents",
+        (_, "settings.visibleAppsDescription") => {
+            "Choose which agents appear in the sidebar switcher (keep at least one)"
+        }
+        (_, "settings.visibleAppsOnlyInstalled") => "Only installed",
+        (_, "settings.visibleAppsShowAll") => "Show all",
+        (_, "settings.visibleAppsNotInstalled") => "Not installed",
+        (_, "settings.visibleAppsKeepOne") => "At least one agent must remain visible",
+        (_, "sessions.manageVisibleApps") => "Manage visible agents…",
+        (_, "tabs.openInNewTab") => "Open another agent in a new tab",
+        (_, "tabs.openAgentInNewTab") => "Open in new tab",
+        (_, "tabs.allVisibleOpen") => "All visible agents are already open",
+        (_, "tabs.alreadyOpen") => "Open",
+        (_, "tabs.closeTab") => "Close tab",
+        (_, "tabs.newTab") => "Open another agent tab",
         (_, "settings.showThinking") => "Show thinking",
         (_, "settings.showThinkingDescription") => "Show collapsible reasoning in responses",
         (_, "settings.includeArchivedSessions") => "Include archived sessions",
