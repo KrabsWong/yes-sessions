@@ -3382,65 +3382,100 @@ fn search_landing_feedback(
     owner: &WeakEntity<YesSessions>,
     cx: &App,
 ) -> AnyElement {
-    let landing = owner
-        .upgrade()
-        .and_then(|owner| owner.read(cx).search_landing);
-    let Some((target, started)) = landing
-        .filter(|(target, started)| *target == index && started.elapsed().as_secs_f32() < 4.)
-    else {
+    let Some(owner_entity) = owner.upgrade() else {
         return content;
     };
-    let should_scroll = owner
-        .upgrade()
-        .is_some_and(|owner| owner.read(cx).search_landing_scroll_pending);
-    let scroll_owner = owner.clone();
+    let app = owner_entity.read(cx);
+    let search_landing = app
+        .search_landing
+        .filter(|(target, started)| *target == index && started.elapsed().as_secs_f32() < 4.);
+    let new_message_landing = app
+        .new_message_landing
+        .filter(|(target, started)| *target == index && started.elapsed().as_secs_f32() < 3.);
+    let should_scroll = app.search_landing_scroll_pending;
+    if search_landing.is_none() && new_message_landing.is_none() {
+        return content;
+    }
+    if let Some((target, started)) = search_landing {
+        let scroll_owner = owner.clone();
+        return div()
+            .debug_selector(move || format!("search-landing-{index}").into())
+            .relative()
+            .w_full()
+            .min_w_0()
+            .child(content)
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        if should_scroll {
+                            window.request_autoscroll(Bounds {
+                                origin: bounds.origin,
+                                size: size(bounds.size.width, bounds.size.height.min(px(48.))),
+                            });
+                        }
+                    },
+                    move |_, _, _, cx| {
+                        if should_scroll {
+                            cx.defer(move |cx| {
+                                let _ = scroll_owner.update(cx, |this, cx| {
+                                    if this.search_landing == Some((target, started)) {
+                                        this.search_landing_scroll_pending = false;
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(8.))
+                    .border_2()
+                    .with_animation(
+                        SharedString::from(format!("search-landing-{target}-{started:?}")),
+                        Animation::new(std::time::Duration::from_secs(4)),
+                        move |view, _| {
+                            let elapsed = started.elapsed().as_secs_f32();
+                            let fade = ((4. - elapsed) / 0.8).clamp(0., 1.);
+                            let pulse = 0.5 + 0.5 * (elapsed * std::f32::consts::TAU / 1.25).cos();
+                            view.border_color(rgb(0xe8b521).opacity((0.35 + pulse * 0.6) * fade))
+                                .bg(rgb(0xffd54f).opacity((0.035 + pulse * 0.075) * fade))
+                        },
+                    ),
+            )
+            .into_any_element();
+    }
+    let Some((target, started)) = new_message_landing else {
+        return content;
+    };
+    let selector = format!("new-message-landing-{target}");
     div()
-        .debug_selector(move || format!("search-landing-{index}").into())
+        .debug_selector(move || selector.clone().into())
         .relative()
         .w_full()
         .min_w_0()
         .child(content)
         .child(
-            canvas(
-                move |bounds, window, _| {
-                    if should_scroll {
-                        window.request_autoscroll(Bounds {
-                            origin: bounds.origin,
-                            size: size(bounds.size.width, bounds.size.height.min(px(48.))),
-                        });
-                    }
-                },
-                move |_, _, _, cx| {
-                    if should_scroll {
-                        cx.defer(move |cx| {
-                            let _ = scroll_owner.update(cx, |this, cx| {
-                                if this.search_landing == Some((target, started)) {
-                                    this.search_landing_scroll_pending = false;
-                                    cx.notify();
-                                }
-                            });
-                        });
-                    }
-                },
-            )
-            .absolute()
-            .inset_0(),
-        )
-        .child(
             div()
                 .absolute()
-                .inset_0()
-                .rounded(px(8.))
-                .border_2()
+                .top(px(-8.))
+                .bottom(px(-8.))
+                .left(px(-8.))
+                .right(px(-8.))
+                .rounded(px(10.))
                 .with_animation(
-                    SharedString::from(format!("search-landing-{target}-{started:?}")),
-                    Animation::new(std::time::Duration::from_secs(4)),
+                    SharedString::from(format!("new-message-landing-{target}-{started:?}")),
+                    Animation::new(std::time::Duration::from_secs(3)),
                     move |view, _| {
                         let elapsed = started.elapsed().as_secs_f32();
-                        let fade = ((4. - elapsed) / 0.8).clamp(0., 1.);
-                        let pulse = 0.5 + 0.5 * (elapsed * std::f32::consts::TAU / 1.25).cos();
-                        view.border_color(rgb(0xe8b521).opacity((0.35 + pulse * 0.6) * fade))
-                            .bg(rgb(0xffd54f).opacity((0.035 + pulse * 0.075) * fade))
+                        let fade = ((3. - elapsed) / 0.8).clamp(0., 1.);
+                        let pulse = 0.5 + 0.5 * (elapsed * std::f32::consts::TAU / 1.1).cos();
+                        view.bg(rgb(0xffd54f).opacity((0.16 + pulse * 0.14) * fade))
                     },
                 ),
         )
@@ -3597,14 +3632,23 @@ fn render_assistant_group(
                 cx,
             ));
         }
-        let target = owner
-            .upgrade()
-            .and_then(|owner| owner.read(cx).search_landing)
-            .map(|(index, _)| index);
+        let landing_targets = owner.upgrade().map(|owner| {
+            let app = owner.read(cx);
+            (
+                app.search_landing.map(|(index, _)| index),
+                app.new_message_landing.map(|(index, _)| index),
+            )
+        });
         let feedback_index = pair
             .tool_result
             .as_ref()
-            .filter(|item| Some(item.index) == target)
+            .filter(|item| {
+                landing_targets
+                    .as_ref()
+                    .is_some_and(|(search, new_message)| {
+                        Some(item.index) == *search || Some(item.index) == *new_message
+                    })
+            })
             .map_or(index, |item| item.index);
         sections.push((
             index,

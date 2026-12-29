@@ -28,6 +28,9 @@ pub(super) struct InactiveTabState {
     pub(super) scroll_subscription: Option<Subscription>,
     pub(super) parent_conversations: Vec<ParentConversation>,
     pub(super) unread_message_count: usize,
+    pub(super) session_unread: HashMap<String, usize>,
+    pub(super) skip_session_unread_once: bool,
+    pub(super) pending_unread_reveal: bool,
     pub(super) loading_sessions: bool,
     pub(super) refreshing_sessions: bool,
     pub(super) loading_detail: bool,
@@ -91,6 +94,9 @@ impl InactiveTabState {
             scroll_subscription: None,
             parent_conversations: Vec::new(),
             unread_message_count: 0,
+            session_unread: HashMap::new(),
+            skip_session_unread_once: false,
+            pending_unread_reveal: false,
             loading_sessions: false,
             refreshing_sessions: false,
             loading_detail: false,
@@ -168,6 +174,15 @@ impl YesSessions {
         std::mem::swap(
             &mut self.unread_message_count,
             &mut tab.unread_message_count,
+        );
+        std::mem::swap(&mut self.session_unread, &mut tab.session_unread);
+        std::mem::swap(
+            &mut self.skip_session_unread_once,
+            &mut tab.skip_session_unread_once,
+        );
+        std::mem::swap(
+            &mut self.pending_unread_reveal,
+            &mut tab.pending_unread_reveal,
         );
         std::mem::swap(&mut self.loading_sessions, &mut tab.loading_sessions);
         std::mem::swap(&mut self.refreshing_sessions, &mut tab.refreshing_sessions);
