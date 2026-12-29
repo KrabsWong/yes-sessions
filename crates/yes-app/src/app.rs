@@ -37,6 +37,10 @@ use yes_core::{
     terminal::{TerminalInfo, resume_session, terminal_info},
 };
 
+const OPEN_NEW_TAB_BUTTON_SIZE: Pixels = px(36.);
+/// Base 320px sidebar minus the open-new-tab button.
+const SIDEBAR_DEFAULT_WIDTH: Pixels = px(284.);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     General,
@@ -674,7 +678,7 @@ impl YesSessions {
             claude_xml_expanded: HashMap::new(),
             marquee_session_id: None,
             sidebar_icon_transition: None,
-            sidebar_width: px(320.),
+            sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             stats_hovered: false,
             navigator_active_message: None,
             navigator_focus: None,
@@ -3000,14 +3004,18 @@ impl YesSessions {
                     visible_apps
                         .iter()
                         .copied()
-                        .fold(menu.min_w(px(288.)), |menu, app_type| {
+                        .fold(menu.min_w(px(252.)), |menu, app_type| {
                             let owner = owner.clone();
                             let selected = app_type == selected_app;
                             let open_in_another_tab = open_tab_apps.contains(&app_type);
                             menu.item(
                                 PopupMenuItem::element(move |_, cx| {
+                                    // Bleed through the menu row's horizontal padding so the
+                                    // selected highlight matches the row's hover highlight.
                                     div()
-                                        .w_full()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .mx_neg_2()
                                         .h(px(32.))
                                         .px_2()
                                         .flex()
@@ -3058,16 +3066,30 @@ impl YesSessions {
                                 }),
                             )
                         });
+                let manage_label = tr(language, "sessions.manageVisibleApps");
                 menu.separator().item(
-                    PopupMenuItem::new(tr(language, "sessions.manageVisibleApps"))
-                        .icon(IconName::Settings)
-                        .on_click(move |_, _, cx| {
-                            let _ = manage_owner.update(cx, |this, cx| {
-                                this.settings_open = true;
-                                this.settings_tab = SettingsTab::General;
-                                cx.notify();
-                            });
-                        }),
+                    PopupMenuItem::element(move |_, _| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .mx_neg_2()
+                            .h(px(26.))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded_md()
+                            .text_size(px(14.))
+                            .child(Icon::new(IconName::Settings).size(px(16.)))
+                            .child(manage_label)
+                    })
+                    .on_click(move |_, _, cx| {
+                        let _ = manage_owner.update(cx, |this, cx| {
+                            this.settings_open = true;
+                            this.settings_tab = SettingsTab::General;
+                            cx.notify();
+                        });
+                    }),
                 )
             })
     }
@@ -3086,7 +3108,7 @@ impl YesSessions {
             .debug_selector(|| "open-new-tab".into())
             .outline()
             .compact()
-            .size(px(36.))
+            .size(OPEN_NEW_TAB_BUTTON_SIZE)
             .child(Icon::new(crate::app_assets::AppIcon::TabPlus).size(px(16.)))
             .disabled(!has_unopened)
             .tooltip(tooltip)
@@ -8751,7 +8773,7 @@ mod tests {
         });
         let mut visual = gpui_kit::VisualTestContext::from_window(*window, cx);
         let sidebar = visual.debug_bounds("sessions-sidebar").unwrap();
-        assert_eq!(sidebar.size.width, px(320.));
+        assert_eq!(sidebar.size.width, super::SIDEBAR_DEFAULT_WIDTH);
         let start = point(sidebar.right() - px(2.), sidebar.center().y);
         let end = point(sidebar.left() + px(420.), start.y);
         visual.simulate_mouse_down(start, MouseButton::Left, Default::default());
