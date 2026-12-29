@@ -30,9 +30,13 @@ IDE 注入的环境与规则默认折叠，原始消息仍可复制。这只是�
 
 只读查询 SQLite 会话索引，显示未标记删除且有本地 JSONL 正文的本地会话及其子代理记录。打开详情或搜索时复用 CodeBuddy 格式解析，支持消息、思考、工具调用与结果、附件和已记录的用量。暂不读取云端会话，也不提供终端恢复。索引没有消息总数，因此侧栏只显示会话与子代理数量。
 
+### OpenCode 的范围
+
+以只读方式打开 `~/.local/share/opencode/opencode.db`，兼容受支持的 OpenCode v1 与 v2 表并对迁移记录去重。当 Shell 工具调用包含 Pi 的 `pi` 命令且本地 Pi 会话目录存在时，Yes Sessions 会按需延迟读取该目录，关联对应的 Pi 会话以便在旁窗口中查看；没有 Shell 命令提及 Pi 或 Pi 会话目录不存在时不会读取 Pi 会话。`pi --no-session`、`pi --help`、`pi --version` 等临时或信息类调用不会关联会话。
+
 ### Antigravity 的范围
 
-以只读方式打开 `conversation_summaries.db` 列出主会话与子代理。查看详情时按需读取本地 `transcript_full.jsonl`（回退 `transcript.jsonl`），解析媒体附件、思考过程、工具调用与结果及 Token 用量。Antigravity 的 `input_tokens` 只记录未命中缓存的输入，Yes Sessions 会加上 `cache_read_tokens`（以及存在时的缓存写入）作为完整输入量，因此缓存命中率按完整提示词规模计算。当 `run_command` 调用包含 `opencode run ...` 或 Pi 的 `pi` 命令时，会在 `~/.local/share/opencode/opencode.db` 或本地 Pi 会话目录存在的情况下只读查询并关联对应 OpenCode 或 Pi 会话，以便在旁窗口中查看。`pi --no-session`、`pi --help`、`pi --version` 等临时或信息类调用不会关联会话。
+以只读方式打开 `conversation_summaries.db` 列出主会话与子代理。查看详情时按需读取本地 `transcript_full.jsonl`（回退 `transcript.jsonl`），解析媒体附件、思考过程、工具调用与结果及 Token 用量。Antigravity 的 `input_tokens` 只记录未命中缓存的输入，Yes Sessions 会加上 `cache_read_tokens`（以及存在时的缓存写入）作为完整输入量，因此缓存命中率按完整提示词规模计算。当 `run_command` 调用包含 `opencode run ...` 或 Pi 的 `pi` 命令时，会在 `~/.local/share/opencode/opencode.db` 或本地 Pi 会话目录存在的情况下只读查询并关联对应 OpenCode 或 Pi 会话，以便在旁窗口中查看。若审批延迟导致工具调用与执行时间分离，会使用配对的工具结果中 `Created At:` 和 `Completed At:` 执行时间戳扩展 Pi 匹配窗口。`pi --no-session`、`pi --help`、`pi --version` 等临时或信息类调用不会关联会话。
 
 ### Pi 的范围
 

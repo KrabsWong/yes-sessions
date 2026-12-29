@@ -431,6 +431,7 @@ fn groupable_tool(message: &SessionMessage, show_thinking: bool) -> bool {
         message.message_type,
         MessageType::ToolUse | MessageType::ToolResult
     ) && !is_subagent_message(message)
+        && message.linked_session.is_none()
         && !message.tool_name.as_deref().is_some_and(is_question_tool)
         && message.attachments.is_empty()
         && (message.message_type == MessageType::ToolResult
@@ -5402,6 +5403,35 @@ mod tests {
         let keys = super::activity_keys(&turns[0].messages, false);
         assert_eq!(keys.len(), 4);
         assert!(keys.values().all(|key| *key == keys[&0]));
+    }
+
+    #[test]
+    fn linked_tool_calls_stay_outside_the_activity_fold() {
+        let mut messages = (0..5)
+            .map(|index| {
+                let mut message = SessionMessage::text(MessageType::ToolUse, "", "");
+                message.tool_name = Some("Shell".into());
+                message.call_id = Some(format!("call-{index}"));
+                message
+                    .metadata
+                    .insert("response_id".into(), json!("response"));
+                message
+            })
+            .collect::<Vec<_>>();
+        messages[2].linked_session = Some(yes_core::LinkedSession {
+            app_type: AppType::OpenCode,
+            session_id: "linked".into(),
+            title: "Linked Pi session".into(),
+            message_count: Some(2),
+        });
+        let turns = super::display_turns(&messages, AppType::OpenCode);
+        assert_eq!(turns.len(), 1);
+        let keys = super::activity_keys(&turns[0].messages, false);
+        assert!(!keys.contains_key(&2));
+        assert!(keys.contains_key(&0));
+        assert_eq!(keys.get(&0), keys.get(&1));
+        assert_eq!(keys.get(&3), keys.get(&4));
+        assert_ne!(keys.get(&0), keys.get(&3));
     }
 
     #[test]

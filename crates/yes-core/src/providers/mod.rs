@@ -21,7 +21,7 @@ pub use codebuddy_cn::CodeBuddyCnProvider;
 pub use codex::CodexProvider;
 pub use cursor::CursorProvider;
 pub use opencode::OpenCodeProvider;
-pub use pi::PiProvider;
+pub use pi::{PiProvider, has_unlinked_pi_command};
 pub use workbuddy::WorkBuddyProvider;
 
 pub trait SessionProvider: Send + Sync {

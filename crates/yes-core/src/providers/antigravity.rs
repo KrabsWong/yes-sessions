@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs,
     path::{Path, PathBuf},
 };
@@ -17,7 +17,7 @@ use crate::{
 
 use super::SessionProvider;
 use super::opencode::{find_linked_opencode_session_with_conn, open_linked_db};
-use super::pi::{PiProvider, command_mentions_pi, find_linked_pi_session};
+use super::pi::{PiProvider, command_mentions_pi, find_linked_pi_session_in_window};
 
 #[derive(Debug, Clone)]
 pub struct AntigravityProvider {
@@ -188,6 +188,14 @@ impl AntigravityProvider {
             }
         };
         let (mut messages, first_message_timestamp) = Self::parse_transcript(&source);
+        let tool_execution_times = messages
+            .iter()
+            .filter(|message| message.message_type == MessageType::ToolResult)
+            .filter_map(|message| {
+                let call_id = message.call_id.clone()?;
+                Some((call_id, tool_result_execution_times(message)))
+            })
+            .collect::<HashMap<_, _>>();
         let needs_linking = messages.iter().any(|message| {
             message.message_type == MessageType::ToolUse
                 && message.tool_name.as_deref() == Some("run_command")
@@ -252,11 +260,19 @@ impl AntigravityProvider {
                 let Some(timestamp_ms) = parse_timestamp_ms(&message.timestamp) else {
                     continue;
                 };
-                message.linked_session = find_linked_pi_session(
+                let (exec_start_ms, exec_end_ms) = message
+                    .call_id
+                    .as_deref()
+                    .and_then(|call_id| tool_execution_times.get(call_id))
+                    .copied()
+                    .unwrap_or((None, None));
+                message.linked_session = find_linked_pi_session_in_window(
                     &pi_sessions,
                     command_line,
                     workspace_path,
                     timestamp_ms,
+                    exec_start_ms.unwrap_or(timestamp_ms),
+                    exec_end_ms.or(exec_start_ms),
                 );
             }
         }
@@ -486,6 +502,30 @@ fn default_opencode_db_path() -> Option<PathBuf> {
             .unwrap_or_default()
             .join(".local/share/opencode/opencode.db"),
     )
+}
+
+fn tool_result_execution_times(message: &SessionMessage) -> (Option<i64>, Option<i64>) {
+    let fallback = parse_timestamp_ms(&message.timestamp);
+    let output = message
+        .tool_output
+        .as_ref()
+        .and_then(|output| output.output.as_deref())
+        .unwrap_or_default();
+    let mut created = None;
+    let mut completed = None;
+    for line in output.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("Created At:") {
+            if let Some(parsed) = parse_timestamp_ms(value.trim()) {
+                created = Some(parsed);
+            }
+        } else if let Some(value) = line.strip_prefix("Completed At:") {
+            if let Some(parsed) = parse_timestamp_ms(value.trim()) {
+                completed = Some(parsed);
+            }
+        }
+    }
+    (created.or(fallback), completed.or(fallback))
 }
 
 fn command_line_from_message(message: &SessionMessage) -> Option<&str> {
@@ -1667,6 +1707,67 @@ mod tests {
                 detail_message.linked_session
             );
         }
+    }
+
+    #[test]
+    fn links_delayed_pi_run_using_tool_result_execution_times() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        create_summary_db(root);
+        insert_summary(
+            root,
+            "conv-delayed-pi",
+            "Delayed Pi",
+            "",
+            2,
+            "2026-12-16T05:00:00Z",
+            r#"["file:///tmp/project"]"#,
+            "",
+            "planner",
+            "2026-12-16 04:00:00+00:00",
+        );
+        let pi_sessions = root.join("pi-sessions");
+        write_pi_session(
+            &pi_sessions,
+            "pi-delayed",
+            "2026-12-16T04:13:01.000Z",
+            "/tmp/project",
+            "Approve delayed feature",
+        );
+        write_transcript(
+            root,
+            "conv-delayed-pi",
+            "transcript_full.jsonl",
+            &[
+                json!({
+                    "type": "PLANNER_RESPONSE",
+                    "content": "",
+                    "timestamp": "2026-12-16T04:10:00Z",
+                    "tool_calls": [{
+                        "name": "run_command",
+                        "args": {"CommandLine": "pi -p \"Approve delayed feature\""}
+                    }]
+                }),
+                json!({
+                    "type": "GENERIC",
+                    "content": "Command output\nCreated At: 2026-12-16T04:13:00Z\nCompleted At: 2026-12-16T04:13:02Z",
+                    "timestamp": "2026-12-16T04:10:02Z"
+                }),
+            ],
+        );
+        let provider = AntigravityProvider::with_root_dir(root.to_path_buf())
+            .with_opencode_db_path(None)
+            .with_pi_sessions_dir(Some(pi_sessions));
+        let detail = provider.session_detail("conv-delayed-pi").unwrap().unwrap();
+        let tool = detail
+            .messages
+            .iter()
+            .find(|message| message.message_type == MessageType::ToolUse)
+            .unwrap();
+        assert_eq!(tool.tool_name.as_deref(), Some("run_command"));
+        let linked = tool.linked_session.as_ref().unwrap();
+        assert_eq!(linked.app_type, AppType::Pi);
+        assert_eq!(linked.session_id, "pi-delayed");
     }
 
     #[test]
