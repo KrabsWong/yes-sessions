@@ -8,7 +8,7 @@ Select a data source, then open a session from the list grouped by **Date** or *
 
 - **Git worktree indicator**: Sessions whose working directory is a linked Git worktree show a worktree badge in the detail header and companion bar.
 - **OpenCode archived sessions**: Enable **Include archived sessions** in **Settings → Experience** to list archived OpenCode sessions, marked with an **Archived** badge.
-- **Linked sessions (side view)**: In Antigravity sessions, `run_command` tool calls that invoke `opencode run ...` show a linked OpenCode session bar. Click **Open Side View** to open that OpenCode session in a companion window next to the main window.
+- **Linked sessions (side view)**: In Antigravity sessions, `run_command` tool calls that invoke `opencode run ...` or a Pi `pi` command can link to the matching OpenCode or Pi session. In OpenCode sessions, shell tool calls that invoke `pi` can link to a Pi session. Click **Open Side View** to open the linked session in a companion window next to the main window; links refresh when local session files change.
 
 Conversations display Markdown, syntax-highlighted code blocks, formatted JSON replies (highlighted code blocks for smaller payloads and a virtualized formatted viewer for large JSON responses), tool calls and results, reasoning, and attachments. CodeBuddy CN questions are separated from IDE-supplied context—expand **Attached context** to read environment information and rules, or copy the original message. System messages (such as subagent results, background shell output, context compactions, injected context, and local commands) render as categorized, collapsible cards and auto-expand when jumped to from search.
 

@@ -30,6 +30,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yes_core::mermaid::{ContentSegment, split_mermaid_blocks};
+use yes_core::providers::{PiProvider, has_unlinked_pi_command};
 use yes_core::{
     AppSettings, AppType, ChatLayout, ContentWidth, Language, LinkedSession, PreferredTerminal,
     ProviderRegistry, Session, SessionDetail, SessionProvider, SettingsStore, ThemePreference,
@@ -77,6 +78,7 @@ struct DetailSourceSignature {
     descendants: Vec<(String, Option<SourceFileSignature>)>,
     primary: SourceFileSignature,
     sqlite_wal: Option<SourceFileSignature>,
+    pi_sessions: Option<Vec<(PathBuf, Option<SystemTime>)>>,
 }
 
 fn source_file_signature(path: PathBuf) -> Option<SourceFileSignature> {
@@ -113,7 +115,22 @@ fn detail_source_signature(session: &Session) -> Option<DetailSourceSignature> {
         descendants: Vec::new(),
         primary,
         sqlite_wal: sqlite_wal.flatten(),
+        pi_sessions: None,
     })
+}
+
+fn with_linked_pi_signature(
+    signature: Option<DetailSourceSignature>,
+    app: AppType,
+    detail: Option<&SessionDetail>,
+) -> Option<DetailSourceSignature> {
+    let mut signature = signature?;
+    if matches!(app, AppType::Antigravity | AppType::OpenCode)
+        && detail.is_some_and(|detail| has_unlinked_pi_command(&detail.messages))
+    {
+        signature.pi_sessions = PiProvider::default_sessions_dir_fingerprint();
+    }
+    Some(signature)
 }
 
 fn subtree_source_signature(
@@ -1459,6 +1476,8 @@ impl YesSessions {
                 session.id == session_id || session.uuid.as_deref() == Some(&session_id)
             })
             .and_then(|session| subtree_source_signature(session, &tab.sessions));
+        let current_signature =
+            with_linked_pi_signature(current_signature, tab.selected_app, tab.detail.as_deref());
         let pending_plan = tab.selected_app == AppType::CodeBuddy
             && tab.detail.as_ref().is_some_and(|detail| {
                 detail.messages.iter().any(|message| {
@@ -1541,8 +1560,9 @@ impl YesSessions {
         }
         match result {
             Ok(Some(detail)) => {
-                tab.detail_source_signature = source_signature;
                 let app = tab.selected_app;
+                tab.detail_source_signature =
+                    with_linked_pi_signature(source_signature, app, Some(&detail));
                 let next_count = conversation_turn_count(&detail.messages, app);
                 if initial_load {
                     tab.navigator_active_message =
@@ -1846,7 +1866,11 @@ impl YesSessions {
                 this.loading_detail = false;
                 match result {
                     Ok(Some(detail)) => {
-                        this.detail_source_signature = source_signature;
+                        this.detail_source_signature = with_linked_pi_signature(
+                            source_signature,
+                            this.selected_app,
+                            Some(&detail),
+                        );
                         let count = conversation_turn_count(&detail.messages, this.selected_app);
                         this.navigator_active_message =
                             detail.messages.iter().position(is_navigable_user_message);
@@ -1885,6 +1909,8 @@ impl YesSessions {
                 session.id == session_id || session.uuid.as_deref() == Some(&session_id)
             })
             .and_then(|session| subtree_source_signature(session, &self.sessions));
+        let current_signature =
+            with_linked_pi_signature(current_signature, self.selected_app, self.detail.as_deref());
         let pending_plan = self.selected_app == AppType::CodeBuddy
             && self.detail.as_ref().is_some_and(|detail| {
                 detail.messages.iter().any(|message| {
@@ -1949,7 +1975,11 @@ impl YesSessions {
                 }
                 this.refreshing_detail = false;
                 if let Ok(Some(detail)) = result {
-                    this.detail_source_signature = source_signature;
+                    this.detail_source_signature = with_linked_pi_signature(
+                        source_signature,
+                        this.selected_app,
+                        Some(&detail),
+                    );
                     let previous_count = this
                         .detail
                         .as_ref()

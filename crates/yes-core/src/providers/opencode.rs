@@ -14,11 +14,13 @@ use crate::{
 };
 
 use super::SessionProvider;
+use super::pi::{PiProvider, command_mentions_pi, find_linked_pi_session_in_window};
 
 #[derive(Debug, Clone)]
 pub struct OpenCodeProvider {
     database_path: PathBuf,
     include_archived: bool,
+    pi_sessions_dir: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -42,6 +44,7 @@ impl Default for OpenCodeProvider {
                 .unwrap_or_default()
                 .join(".local/share/opencode/opencode.db"),
             include_archived: false,
+            pi_sessions_dir: Some(PiProvider::default_sessions_dir()),
         }
     }
 }
@@ -51,11 +54,17 @@ impl OpenCodeProvider {
         Self {
             database_path,
             include_archived: false,
+            pi_sessions_dir: Some(PiProvider::default_sessions_dir()),
         }
     }
 
     pub fn with_include_archived(mut self, include_archived: bool) -> Self {
         self.include_archived = include_archived;
+        self
+    }
+
+    pub fn with_pi_sessions_dir(mut self, path: Option<PathBuf>) -> Self {
+        self.pi_sessions_dir = path;
         self
     }
 
@@ -376,6 +385,11 @@ impl OpenCodeProvider {
                                 .metadata
                                 .insert(crate::timeline::META_END_MS.into(), json!(end));
                         }
+                        if let Some(ran) = time.get("ran").and_then(Value::as_i64) {
+                            message
+                                .metadata
+                                .insert("opencode_tool_ran_ms".into(), json!(ran));
+                        }
                     }
                     message.model = model.clone();
                     message.model_provider = model_provider.clone();
@@ -586,6 +600,7 @@ impl SessionProvider for OpenCodeProvider {
                 }
             }
             let mut session = self.base_session(row, &worktrees);
+            self.link_pi_sessions(&mut messages, session.directory.as_deref());
             session.message_count = messages.len();
             session.last_message = messages
                 .last()
@@ -602,6 +617,48 @@ impl SessionProvider for OpenCodeProvider {
 }
 
 impl OpenCodeProvider {
+    fn link_pi_sessions(&self, messages: &mut [SessionMessage], session_directory: Option<&Path>) {
+        let Some(pi_sessions_dir) = self.pi_sessions_dir.as_deref() else {
+            return;
+        };
+        let has_candidate = messages
+            .iter()
+            .any(|message| shell_command_line(message).is_some_and(command_mentions_pi));
+        if !has_candidate || !pi_sessions_dir.is_dir() {
+            return;
+        }
+        let pi_sessions = PiProvider::with_sessions_dir(pi_sessions_dir.to_path_buf())
+            .sessions()
+            .unwrap_or_default();
+        for message in messages {
+            if message.message_type != MessageType::ToolUse || message.linked_session.is_some() {
+                continue;
+            }
+            let Some(command_line) = shell_command_line(message) else {
+                continue;
+            };
+            if !command_mentions_pi(command_line) {
+                continue;
+            }
+            let Some(start_ms) = metadata_i64(message, crate::timeline::META_START_MS)
+                .or_else(|| parse_rfc3339_ms(&message.timestamp))
+            else {
+                continue;
+            };
+            let anchor_ms = metadata_i64(message, "opencode_tool_ran_ms").unwrap_or(start_ms);
+            let end_ms = metadata_i64(message, crate::timeline::META_END_MS);
+            let workspace = effective_pi_workspace(message.tool_input.as_ref(), session_directory);
+            message.linked_session = find_linked_pi_session_in_window(
+                &pi_sessions,
+                command_line,
+                workspace.as_deref(),
+                start_ms,
+                anchor_ms,
+                end_ms,
+            );
+        }
+    }
+
     fn legacy_messages(connection: &Connection, session_id: &str) -> Result<Vec<SessionMessage>> {
         let mut parts_statement = connection.prepare(
             "SELECT data FROM part WHERE session_id = ?1 AND message_id = ?2 ORDER BY time_created ASC",
@@ -868,6 +925,70 @@ impl OpenCodeProvider {
         }
         messages
     }
+}
+
+fn shell_command_line(message: &SessionMessage) -> Option<&str> {
+    if message.message_type != MessageType::ToolUse {
+        return None;
+    }
+    let tool_name = message.tool_name.as_deref()?;
+    if !["shell", "bash", "run_command"]
+        .iter()
+        .any(|name| tool_name.eq_ignore_ascii_case(name))
+    {
+        return None;
+    }
+    let input = message.tool_input.as_ref()?;
+    input
+        .get("command")
+        .and_then(Value::as_str)
+        .filter(|command| !command.trim().is_empty())
+        .or_else(|| {
+            input
+                .get("CommandLine")
+                .and_then(Value::as_str)
+                .filter(|command| !command.trim().is_empty())
+        })
+}
+
+fn metadata_i64(message: &SessionMessage, key: &str) -> Option<i64> {
+    message.metadata.get(key).and_then(Value::as_i64)
+}
+
+fn parse_rfc3339_ms(value: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(value.trim())
+        .ok()
+        .map(|parsed| parsed.timestamp_millis())
+}
+
+fn effective_pi_workspace(
+    input: Option<&Map<String, Value>>,
+    session_directory: Option<&Path>,
+) -> Option<String> {
+    let explicit = input.and_then(|input| {
+        ["workdir", "cwd"].into_iter().find_map(|key| {
+            input
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+        })
+    });
+    if let Some(path) = explicit {
+        let path = PathBuf::from(path);
+        let resolved = if path.is_relative() {
+            session_directory
+                .filter(|directory| !directory.as_os_str().is_empty())
+                .map(|directory| directory.join(&path))
+                .unwrap_or(path)
+        } else {
+            path
+        };
+        return Some(resolved.to_string_lossy().into_owned());
+    }
+    session_directory
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .map(|directory| directory.to_string_lossy().into_owned())
 }
 
 fn strip_outer_xml_tag<'a>(source: &'a str, tag: &str) -> Option<(&'a str, String)> {
@@ -1352,7 +1473,7 @@ mod tests {
                 "content": [
                     {"type": "reasoning", "text": "Thinking"},
                     {"type": "tool", "id": "call-1", "name": "read",
-                     "state": {"status": "completed", "input": {"path": "a"}, "time": {"start": 2_000, "end": 3_500}}}
+                     "state": {"status": "completed", "input": {"path": "a"}, "time": {"start": 2_000, "end": 3_500, "ran": 2_800}}}
                 ]
             }),
             1_000,
@@ -1364,6 +1485,7 @@ mod tests {
         assert_eq!(tool.metadata["timeline_response_end_ms"], json!(5_000));
         assert_eq!(tool.metadata["timeline_start_ms"], json!(2_000));
         assert_eq!(tool.metadata["timeline_end_ms"], json!(3_500));
+        assert_eq!(tool.metadata["opencode_tool_ran_ms"], json!(2_800));
         assert_eq!(tool.metadata["subtype"], json!("completed"));
     }
 
@@ -2349,6 +2471,227 @@ mod tests {
             .path()
             .join("missing-opencode.db");
         assert!(open_linked_db(&missing).is_none());
+    }
+
+    fn write_linked_pi_session(dir: &Path, id: &str, timestamp: &str, cwd: &str, prompt: &str) {
+        let path = dir.join(format!("--tmp-project--/2026-01-01T00-00-00_{id}.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let records = [
+            json!({
+                "type": "session",
+                "id": id,
+                "timestamp": timestamp,
+                "cwd": cwd
+            }),
+            json!({
+                "type": "message",
+                "id": "u1",
+                "parentId": null,
+                "timestamp": timestamp,
+                "message": {"role": "user", "content": prompt}
+            }),
+            json!({
+                "type": "message",
+                "id": "a1",
+                "parentId": "u1",
+                "timestamp": timestamp,
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "answer"}]
+                }
+            }),
+        ];
+        std::fs::write(
+            path,
+            records
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn v2_links_pi_shell_tools_to_pi_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let database_path = temp.path().join("opencode.db");
+        let pi_sessions = temp.path().join("pi-sessions");
+        let tool_ms = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:10.000Z")
+            .unwrap()
+            .timestamp_millis();
+        write_linked_pi_session(
+            &pi_sessions,
+            "pi-v2",
+            "2026-01-01T00:00:11.000Z",
+            "/tmp/opencode-v2",
+            "V2 linked prompt",
+        );
+        let connection = Connection::open(&database_path).unwrap();
+        connection
+            .execute_batch(
+                r#"
+            CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER, parent_id TEXT);
+            CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+            CREATE TABLE part (session_id TEXT, message_id TEXT, time_created INTEGER, data TEXT);
+            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER, parent_id TEXT);
+            CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+            "#,
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session_v2 VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)",
+                params![
+                    "ses_v2",
+                    "/tmp/opencode-v2",
+                    "V2 task",
+                    tool_ms - 10_000,
+                    tool_ms
+                ],
+            )
+            .unwrap();
+        let data = json!({
+            "content": [{
+                "type": "tool",
+                "id": "call-v2",
+                "name": "shell",
+                "state": {
+                    "status": "completed",
+                    "input": {"CommandLine": "pi -p --model foo \"V2 linked prompt\""},
+                    "time": {"start": tool_ms, "end": tool_ms + 5_000, "ran": tool_ms + 1_000}
+                }
+            }]
+        });
+        connection
+            .execute(
+                "INSERT INTO session_message VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    "msg-v2",
+                    "ses_v2",
+                    "assistant",
+                    1,
+                    tool_ms,
+                    data.to_string()
+                ],
+            )
+            .unwrap();
+        drop(connection);
+
+        let provider = OpenCodeProvider::with_database_path(database_path)
+            .with_pi_sessions_dir(Some(pi_sessions));
+        let detail = provider.session_detail("ses_v2").unwrap().unwrap();
+        let tool = detail
+            .messages
+            .iter()
+            .find(|message| message.message_type == MessageType::ToolUse)
+            .unwrap();
+        assert_eq!(
+            tool.metadata["opencode_tool_ran_ms"],
+            json!(tool_ms + 1_000)
+        );
+        let linked = tool.linked_session.as_ref().unwrap();
+        assert_eq!(linked.app_type, AppType::Pi);
+        assert_eq!(linked.session_id, "pi-v2");
+        assert_eq!(linked.title, "V2 linked prompt");
+    }
+
+    #[test]
+    fn legacy_links_pi_shell_tools_with_relative_cwd() {
+        let temp = tempfile::tempdir().unwrap();
+        let database_path = temp.path().join("opencode.db");
+        let pi_sessions = temp.path().join("pi-sessions");
+        let tool_ms = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:10.000Z")
+            .unwrap()
+            .timestamp_millis();
+        write_linked_pi_session(
+            &pi_sessions,
+            "pi-legacy",
+            "2026-01-01T00:00:10.500Z",
+            "/tmp/opencode-legacy/subdir",
+            "Legacy linked prompt",
+        );
+        let connection = Connection::open(&database_path).unwrap();
+        connection
+            .execute_batch(
+                r#"
+            CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER, parent_id TEXT);
+            CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+            CREATE TABLE part (session_id TEXT, message_id TEXT, time_created INTEGER, data TEXT);
+            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER, parent_id TEXT);
+            CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+            "#,
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)",
+                params![
+                    "ses_legacy",
+                    "/tmp/opencode-legacy",
+                    "Legacy task",
+                    tool_ms - 10_000,
+                    tool_ms
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO message VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    "msg-legacy",
+                    "ses_legacy",
+                    tool_ms,
+                    json!({"role": "assistant"}).to_string()
+                ],
+            )
+            .unwrap();
+        let part = json!({
+            "type": "tool",
+            "tool": "bash",
+            "callID": "call-legacy",
+            "state": {
+                "status": "completed",
+                "input": {
+                    "command": "pi -p --model foo \"Legacy linked prompt\"",
+                    "cwd": "subdir"
+                },
+                "time": {"start": tool_ms, "end": tool_ms + 2_000}
+            }
+        });
+        connection
+            .execute(
+                "INSERT INTO part VALUES (?1, ?2, ?3, ?4)",
+                params!["ses_legacy", "msg-legacy", tool_ms, part.to_string()],
+            )
+            .unwrap();
+        drop(connection);
+
+        let provider = OpenCodeProvider::with_database_path(database_path.clone())
+            .with_pi_sessions_dir(Some(pi_sessions));
+        let detail = provider.session_detail("ses_legacy").unwrap().unwrap();
+        let tool = detail
+            .messages
+            .iter()
+            .find(|message| message.message_type == MessageType::ToolUse)
+            .unwrap();
+        let linked = tool.linked_session.as_ref().unwrap();
+        assert_eq!(linked.app_type, AppType::Pi);
+        assert_eq!(linked.session_id, "pi-legacy");
+        assert_eq!(linked.title, "Legacy linked prompt");
+
+        let missing_dir_provider = OpenCodeProvider::with_database_path(database_path)
+            .with_pi_sessions_dir(Some(temp.path().join("missing-pi-sessions")));
+        let unlinked = missing_dir_provider
+            .session_detail("ses_legacy")
+            .unwrap()
+            .unwrap();
+        assert!(
+            unlinked
+                .messages
+                .iter()
+                .all(|message| message.linked_session.is_none())
+        );
     }
 
     #[test]
