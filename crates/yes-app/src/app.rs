@@ -2966,7 +2966,23 @@ impl YesSessions {
             .border_color(cx.theme().border.opacity(0.5))
             .bg(cx.theme().background)
             .children(tabs)
-            .child(add_tab)
+            // The sidebar's new-tab button takes over while the sidebar is visible.
+            .when(
+                (self.settings.sidebar_collapsed || self.dashboard_open) && has_unopened,
+                |view| {
+                    view.child(
+                        div()
+                            .flex_none()
+                            .with_animation(
+                                "tab-bar-add-tab",
+                                Animation::new(Duration::from_millis(180))
+                                    .with_easing(|t| 1. - (1. - t).powi(3)),
+                                |element, phase| element.opacity(phase),
+                            )
+                            .child(add_tab),
+                    )
+                },
+            )
             .into_any_element()
     }
 
@@ -3371,7 +3387,9 @@ impl YesSessions {
                             .min_w_0()
                             .child(self.render_provider_selector(cx)),
                     )
-                    .child(self.render_open_new_tab_button(cx)),
+                    .when(!self.unopened_visible_apps().is_empty(), |view| {
+                        view.child(self.render_open_new_tab_button(cx))
+                    }),
             )
             .child(
                 div()
@@ -8665,6 +8683,7 @@ mod tests {
             app.sessions_generation += 1;
             app.loading_sessions = false;
             app.selected_app = AppType::Claude;
+            app.settings.sidebar_collapsed = false;
             let mut registry = yes_core::providers::ProviderRegistry::default();
             registry.register(std::sync::Arc::new(
                 yes_core::providers::ClaudeProvider::with_root(provider_root.clone()),
@@ -9325,17 +9344,36 @@ mod tests {
         assert!(visual.debug_bounds("agent-tab-bar").is_some());
         assert!(visual.debug_bounds("agent-tab-claude").is_some());
         assert!(visual.debug_bounds("agent-tab-codebuddy").is_some());
-        assert!(visual.debug_bounds("add-tab-button").is_some());
-        let open_button = visual.debug_bounds("open-new-tab").unwrap();
         app.read_with(cx, |app, _| {
             assert_eq!(app.tab_order.len(), 2);
             assert!(app.unopened_visible_apps().is_empty());
         });
+        // Every visible agent is already open, so both new-tab affordances are hidden.
+        assert!(visual.debug_bounds("open-new-tab").is_none());
+        assert!(visual.debug_bounds("add-tab-button").is_none());
 
-        // Both visible agents are already open, so the Position B button is disabled.
-        visual.simulate_click(open_button.center(), Default::default());
+        app.update(cx, |app, cx| {
+            app.settings.sidebar_collapsed = true;
+            cx.notify();
+        });
         visual.run_until_parked();
-        app.read_with(cx, |app, _| assert_eq!(app.tab_order.len(), 2));
+        assert!(visual.debug_bounds("open-new-tab").is_none());
+        assert!(visual.debug_bounds("add-tab-button").is_none());
+
+        app.update(cx, |app, cx| {
+            app.settings.hidden_apps.clear();
+            cx.notify();
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("add-tab-button").is_some());
+
+        app.update(cx, |app, cx| {
+            app.settings.sidebar_collapsed = false;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("open-new-tab").is_some());
+        assert!(visual.debug_bounds("add-tab-button").is_none());
 
         let _ = fs::remove_dir_all(root);
     }
