@@ -380,6 +380,41 @@ fn unread_after_refresh(current: usize, previous: usize, next: usize, scrolled_u
     }
 }
 
+fn session_unread_total(unread: &HashMap<String, usize>) -> usize {
+    unread.values().sum()
+}
+
+fn accumulate_session_unread(
+    previous: &[Session],
+    next: &[Session],
+    unread: &mut HashMap<String, usize>,
+    skip_session_id: Option<&str>,
+) {
+    if previous.is_empty() {
+        return;
+    }
+    let previous_counts = previous
+        .iter()
+        .map(|session| (session.id.as_str(), session.message_count))
+        .collect::<HashMap<_, _>>();
+    let mut next_ids = HashSet::new();
+    for session in next {
+        next_ids.insert(session.id.as_str());
+        if skip_session_id == Some(session.id.as_str()) {
+            continue;
+        }
+        let delta = previous_counts
+            .get(session.id.as_str())
+            .map_or(session.message_count, |previous_count| {
+                session.message_count.saturating_sub(*previous_count)
+            });
+        if delta > 0 {
+            *unread.entry(session.id.clone()).or_default() += delta;
+        }
+    }
+    unread.retain(|id, _| next_ids.contains(id.as_str()));
+}
+
 fn selection_after_refresh(
     previous: &[Session],
     next: &[Session],
@@ -511,6 +546,7 @@ pub struct YesSessions {
     root_focus: FocusHandle,
     pub(crate) search_landing_scroll_pending: bool,
     pub(crate) search_landing: Option<(usize, Instant)>,
+    pub(crate) new_message_landing: Option<(usize, Instant)>,
     session_search: SessionSearch,
     agent_search: AgentSearch,
     agent_search_landing: Option<AgentSearchLanding>,
@@ -542,6 +578,9 @@ pub struct YesSessions {
     scroll_subscription: Option<Subscription>,
     parent_conversations: Vec<ParentConversation>,
     unread_message_count: usize,
+    session_unread: HashMap<String, usize>,
+    skip_session_unread_once: bool,
+    pending_unread_reveal: bool,
     loading_sessions: bool,
     refreshing_sessions: bool,
     loading_detail: bool,
@@ -620,6 +659,7 @@ impl YesSessions {
             root_focus: cx.focus_handle(),
             search_landing: None,
             search_landing_scroll_pending: false,
+            new_message_landing: None,
             session_search: SessionSearch::default(),
             agent_search: AgentSearch::default(),
             agent_search_landing: None,
@@ -653,6 +693,9 @@ impl YesSessions {
             scroll_subscription: None,
             parent_conversations: Vec::new(),
             unread_message_count: 0,
+            session_unread: HashMap::new(),
+            skip_session_unread_once: false,
+            pending_unread_reveal: false,
             loading_sessions: false,
             refreshing_sessions: false,
             loading_detail: false,
@@ -741,9 +784,13 @@ impl YesSessions {
         cx: &mut Context<Self>,
     ) {
         self.selected_app = app_type;
+        let unread = self.session_unread.get(&session_id).copied().unwrap_or(0);
         self.reset_detail(cx);
         self.selected_session_id = Some(session_id.clone());
+        self.pending_unread_reveal = unread > 0;
+        self.session_unread.remove(&session_id);
         self.loading_detail = true;
+        cx.notify();
         let generation = self.detail_generation;
         let Some(provider) = self.registry.get(app_type) else {
             self.loading_detail = false;
@@ -764,8 +811,10 @@ impl YesSessions {
                     return;
                 }
                 this.loading_detail = false;
+                let reveal_unread = std::mem::replace(&mut this.pending_unread_reveal, false);
                 match result {
                     Ok(Some(detail)) => {
+                        let last_message = detail.messages.len().checked_sub(1);
                         let count = conversation_turn_count(&detail.messages, this.selected_app);
                         this.navigator_active_message =
                             detail.messages.iter().position(is_navigable_user_message);
@@ -773,9 +822,17 @@ impl YesSessions {
                         this.conversation_state.update(cx, |state, cx| {
                             state.reset(count, cx);
                             if count > 0 {
-                                let _ = state.scroll_to_item(0, cx);
+                                if reveal_unread {
+                                    state.scroll_to_end(cx);
+                                } else {
+                                    let _ = state.scroll_to_item(0, cx);
+                                }
                             }
                         });
+                        if reveal_unread {
+                            this.new_message_landing =
+                                last_message.map(|index| (index, Instant::now()));
+                        }
                         if this.detail_view == SessionDetailView::Timeline {
                             this.ensure_timeline(cx);
                         }
@@ -932,7 +989,7 @@ impl YesSessions {
             let scrolled_up = state.is_scrolled_up();
             let clear_unread = this.unread_message_count > 0 && state.is_following_tail();
             if clear_unread {
-                this.unread_message_count = 0;
+                this.set_active_unread(0);
             }
             if clear_unread || scrolled_up != was_scrolled_up {
                 was_scrolled_up = scrolled_up;
@@ -946,6 +1003,39 @@ impl YesSessions {
             self.conversation_state.clone(),
             cx,
         ));
+    }
+
+    fn set_active_unread(&mut self, count: usize) {
+        self.unread_message_count = count;
+        if let Some(id) = self.selected_session_id.clone() {
+            if count > 0 {
+                self.session_unread.insert(id, count);
+            } else {
+                self.session_unread.remove(&id);
+            }
+        }
+    }
+
+    fn restore_active_unread_after_tab_switch(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.selected_session_id.clone() else {
+            self.unread_message_count = 0;
+            return;
+        };
+        let unread = self.session_unread.get(&session_id).copied().unwrap_or(0);
+        if unread == 0 {
+            self.unread_message_count = 0;
+            return;
+        }
+        self.unread_message_count = unread;
+        if let Some(detail) = self.detail.clone() {
+            self.conversation_state
+                .update(cx, |state, cx| state.scroll_to_end(cx));
+            if let Some(last_message) = detail.messages.len().checked_sub(1) {
+                self.new_message_landing = Some((last_message, Instant::now()));
+            }
+        } else {
+            self.pending_unread_reveal = true;
+        }
     }
 
     pub fn configure_theme(preference: ThemePreference, window: &mut Window, cx: &mut App) {
@@ -1150,6 +1240,10 @@ impl YesSessions {
         self.session_search = SessionSearch::default();
         self.parent_conversations.clear();
         self.unread_message_count = 0;
+        self.session_unread.clear();
+        self.skip_session_unread_once = false;
+        self.pending_unread_reveal = false;
+        self.new_message_landing = None;
         self.sessions_generation += 1;
         self.detail_generation += 1;
         let generation = self.sessions_generation;
@@ -1228,6 +1322,7 @@ impl YesSessions {
                         self.select_session(first.id, cx);
                     }
                     if needs_full_refresh {
+                        self.skip_session_unread_once = true;
                         self.refresh_sessions(cx);
                     }
                 }
@@ -1261,6 +1356,9 @@ impl YesSessions {
                 tab.timeline_children_loaded = false;
                 tab.timeline_loading = false;
                 tab.unread_message_count = 0;
+                tab.session_unread.clear();
+                tab.skip_session_unread_once = needs_full_refresh;
+                tab.pending_unread_reveal = false;
                 tab.agent_search = AgentSearch::default();
                 tab.agent_search_landing = None;
                 tab.session_search = SessionSearch::default();
@@ -1288,6 +1386,9 @@ impl YesSessions {
         tab.session_search = SessionSearch::default();
         tab.parent_conversations.clear();
         tab.unread_message_count = 0;
+        tab.session_unread.clear();
+        tab.skip_session_unread_once = false;
+        tab.pending_unread_reveal = false;
         tab.sessions_generation += 1;
         tab.detail_generation += 1;
         let generation = tab.sessions_generation;
@@ -1401,6 +1502,7 @@ impl YesSessions {
                 return;
             }
             self.refreshing_sessions = false;
+            let skip_unread = std::mem::take(&mut self.skip_session_unread_once);
             let Ok(sessions) = result else { return };
             let selection = selection_after_refresh(
                 self.sessions.as_slice(),
@@ -1409,6 +1511,15 @@ impl YesSessions {
             );
             let changed = self.sessions.as_slice() != sessions.as_slice();
             if changed {
+                let selected_id = self.selected_session_id.clone();
+                if !skip_unread {
+                    accumulate_session_unread(
+                        self.sessions.as_slice(),
+                        &sessions,
+                        &mut self.session_unread,
+                        selected_id.as_deref(),
+                    );
+                }
                 self.sessions = Arc::new(sessions);
                 self.sync_agent_search_directories();
             }
@@ -1431,6 +1542,7 @@ impl YesSessions {
             return;
         }
         tab.refreshing_sessions = false;
+        let skip_unread = std::mem::take(&mut tab.skip_session_unread_once);
         let Ok(sessions) = result else { return };
         let selection = selection_after_refresh(
             tab.sessions.as_slice(),
@@ -1439,7 +1551,16 @@ impl YesSessions {
         );
         let changed = tab.sessions.as_slice() != sessions.as_slice();
         if changed {
+            if !skip_unread {
+                accumulate_session_unread(
+                    tab.sessions.as_slice(),
+                    &sessions,
+                    &mut tab.session_unread,
+                    None,
+                );
+            }
             tab.sessions = Arc::new(sessions);
+            tab.unread_message_count = session_unread_total(&tab.session_unread);
         }
         if selection != tab.selected_session_id {
             tab.selected_session_id = selection;
@@ -1454,7 +1575,6 @@ impl YesSessions {
             tab.timeline_children_signature = None;
             tab.timeline_children_loaded = false;
             tab.timeline_loading = false;
-            tab.unread_message_count = 0;
             hide_mermaid_views(&mut tab.mermaid_views, cx);
             tab.mermaid_prepared_for = Default::default();
             cx.notify();
@@ -1562,6 +1682,7 @@ impl YesSessions {
         } else {
             tab.refreshing_detail = false;
         }
+        let reveal_unread = std::mem::replace(&mut tab.pending_unread_reveal, false);
         match result {
             Ok(Some(detail)) => {
                 let app = tab.selected_app;
@@ -1575,7 +1696,11 @@ impl YesSessions {
                     tab.conversation_state.update(cx, |state, cx| {
                         state.reset(next_count, cx);
                         if next_count > 0 {
-                            let _ = state.scroll_to_item(0, cx);
+                            if reveal_unread {
+                                state.scroll_to_end(cx);
+                            } else {
+                                let _ = state.scroll_to_item(0, cx);
+                            }
                         }
                     });
                 } else if tab.detail.as_deref() != Some(&detail) {
@@ -1590,14 +1715,6 @@ impl YesSessions {
                         hide_mermaid_views(&mut tab.mermaid_views, cx);
                         tab.mermaid_prepared_for = Default::default();
                     }
-                    tab.unread_message_count = unread_after_refresh(
-                        tab.unread_message_count,
-                        tab.detail
-                            .as_ref()
-                            .map_or(0, |detail| detail.messages.len()),
-                        detail.messages.len(),
-                        true,
-                    );
                     tab.detail = Some(Arc::new(detail));
                     tab.conversation_state.update(cx, |state, cx| {
                         update_conversation_scroll(state, previous_count, next_count, cx);
@@ -1655,6 +1772,7 @@ impl YesSessions {
         ));
         self.swap_active_tab_state(&mut new_tab);
         new_tab.id = old_active_id;
+        new_tab.unread_message_count = session_unread_total(&new_tab.session_unread);
         self.inactive_tabs.insert(old_active_id, new_tab);
         self.active_tab_id = tab_id;
         self.tab_order.push(tab_id);
@@ -1678,10 +1796,12 @@ impl YesSessions {
         hide_only_mermaid_views(&self.mermaid_views, cx);
         self.swap_active_tab_state(&mut target);
         target.id = old_active_id;
+        target.unread_message_count = session_unread_total(&target.session_unread);
         self.inactive_tabs.insert(old_active_id, target);
         self.active_tab_id = tab_id;
         self.dashboard_open = false;
-        self.unread_message_count = 0;
+        self.new_message_landing = None;
+        self.restore_active_unread_after_tab_switch(cx);
         if self.detail_view == SessionDetailView::Timeline {
             self.ensure_timeline(cx);
         }
@@ -1711,7 +1831,8 @@ impl YesSessions {
             self.active_tab_id = neighbor_id;
             self.tab_order.remove(position);
             self.dashboard_open = false;
-            self.unread_message_count = 0;
+            self.new_message_landing = None;
+            self.restore_active_unread_after_tab_switch(cx);
             if self.detail_view == SessionDetailView::Timeline {
                 self.ensure_timeline(cx);
             }
@@ -1751,6 +1872,8 @@ impl YesSessions {
         self.search_landing_scroll_pending = false;
         self.session_search = SessionSearch::default();
         self.unread_message_count = 0;
+        self.pending_unread_reveal = false;
+        self.new_message_landing = None;
         self.detail_generation += 1;
         self.selected_session_id = None;
         self.error = None;
@@ -1825,9 +1948,13 @@ impl YesSessions {
                 self.group_visible_counts.remove(&key);
             }
         }
+        let unread = self.session_unread.get(&session_id).copied().unwrap_or(0);
         self.reset_detail(cx);
         self.selected_session_id = Some(session_id.clone());
+        self.pending_unread_reveal = unread > 0;
+        self.session_unread.remove(&session_id);
         self.loading_detail = true;
+        cx.notify();
         let generation = self.detail_generation;
         let tab_id = self.active_tab_id;
         let Some(provider) = self.registry.get(self.selected_app) else {
@@ -1868,6 +1995,7 @@ impl YesSessions {
                     return;
                 }
                 this.loading_detail = false;
+                let reveal_unread = std::mem::replace(&mut this.pending_unread_reveal, false);
                 match result {
                     Ok(Some(detail)) => {
                         this.detail_source_signature = with_linked_pi_signature(
@@ -1875,6 +2003,7 @@ impl YesSessions {
                             this.selected_app,
                             Some(&detail),
                         );
+                        let last_message = detail.messages.len().checked_sub(1);
                         let count = conversation_turn_count(&detail.messages, this.selected_app);
                         this.navigator_active_message =
                             detail.messages.iter().position(is_navigable_user_message);
@@ -1882,9 +2011,17 @@ impl YesSessions {
                         this.conversation_state.update(cx, |state, cx| {
                             state.reset(count, cx);
                             if count > 0 {
-                                let _ = state.scroll_to_item(0, cx);
+                                if reveal_unread {
+                                    state.scroll_to_end(cx);
+                                } else {
+                                    let _ = state.scroll_to_item(0, cx);
+                                }
                             }
                         });
+                        if reveal_unread {
+                            this.new_message_landing =
+                                last_message.map(|index| (index, Instant::now()));
+                        }
                         if this.detail_view == SessionDetailView::Timeline {
                             this.ensure_timeline(cx);
                         }
@@ -1997,7 +2134,7 @@ impl YesSessions {
                             hide_mermaid_views(&mut this.mermaid_views, cx);
                             this.mermaid_prepared_for = Default::default();
                         }
-                        this.unread_message_count = unread_after_refresh(
+                        let next_unread = unread_after_refresh(
                             this.unread_message_count,
                             this.detail
                                 .as_ref()
@@ -2005,6 +2142,7 @@ impl YesSessions {
                             detail.messages.len(),
                             !this.conversation_state.read(cx).is_following_tail(),
                         );
+                        this.set_active_unread(next_unread);
                         this.detail = Some(Arc::new(detail));
                         this.conversation_state.update(cx, |state, cx| {
                             update_conversation_scroll(state, previous_count, next_count, cx);
@@ -2339,7 +2477,7 @@ impl YesSessions {
             self.expanded_messages = saved.expanded_messages;
             self.user_context_expanded = saved.user_context_expanded;
             self.claude_xml_expanded = saved.claude_xml_expanded;
-            self.unread_message_count = saved.unread;
+            self.set_active_unread(saved.unread);
             self.navigator_active_message = saved.active_message;
             self.detail_source_signature = saved.source_signature;
             if self.detail_view == SessionDetailView::Timeline {
@@ -3346,6 +3484,7 @@ impl YesSessions {
         let view_mode = self.session_view_mode;
         let expanded_parents = self.expanded_parents.clone();
         let parent_transition = self.parent_transition.clone();
+        let session_unread = self.session_unread.clone();
         let marquee_session_id = self.marquee_session_id.clone();
         let marquee_enabled = self.settings.enable_title_marquee;
         let group_keys = sessions
@@ -3772,6 +3911,9 @@ impl YesSessions {
                                         });
                                 };
                                 let is_selected = selected.as_deref() == Some(session.id.as_str());
+                                let unread_count =
+                                    session_unread.get(&session.id).copied().unwrap_or(0);
+                                let unread_selector = format!("session-unread-{}", session.id);
                                 let is_subagent =
                                     session.kind == yes_core::model::SessionKind::Subagent;
                                 let base_title = if session.first_message.is_empty() {
@@ -4095,6 +4237,40 @@ impl YesSessions {
                                     .h(px(36.))
                                     .pl(px(16. + (depth.min(4) * 20) as f32))
                                     .pr_2()
+                                    .when(unread_count > 0, |view| {
+                                        let label = if unread_count > 99 {
+                                            "99+".to_string()
+                                        } else {
+                                            unread_count.to_string()
+                                        };
+                                        view.child(
+                                            div()
+                                                .debug_selector(move || {
+                                                    unread_selector.clone().into()
+                                                })
+                                                .absolute()
+                                                .left(px(0.))
+                                                .top(px(10.))
+                                                .min_w(px(16.))
+                                                .h(px(16.))
+                                                .px(px(3.))
+                                                .rounded_full()
+                                                .bg(cx.theme().primary)
+                                                .text_color(cx.theme().primary_foreground)
+                                                .text_size(px(9.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .with_animation(
+                                                    ("session-unread-badge", index),
+                                                    Animation::new(Duration::from_millis(180))
+                                                        .with_easing(|t| 1. - (1. - t).powi(3)),
+                                                    |element, phase| element.opacity(phase),
+                                                )
+                                                .child(label),
+                                        )
+                                    })
                                     .child(row)
                             })
                             .collect::<Vec<_>>()
@@ -4786,7 +4962,7 @@ impl YesSessions {
             )
             .on_action(
                 cx.listener(|this, _: &crate::commands::ScrollSessionToBottom, _, cx| {
-                    this.unread_message_count = 0;
+                    this.set_active_unread(0);
                     this.conversation_state
                         .update(cx, |state, cx| state.scroll_to_end(cx));
                     cx.notify();
@@ -5099,7 +5275,34 @@ impl YesSessions {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .overflow_hidden()
                                                 .child(title_view),
-                                        ),
+                                        )
+                                        .when(unread > 0, |view| {
+                                            let label = if unread > 99 {
+                                                "99+".to_string()
+                                            } else {
+                                                unread.to_string()
+                                            };
+                                            view.child(
+                                                div()
+                                                    .debug_selector(|| {
+                                                        "session-detail-unread".into()
+                                                    })
+                                                    .flex_none()
+                                                    .mt(px(2.))
+                                                    .min_w(px(20.))
+                                                    .h(px(20.))
+                                                    .px(px(6.))
+                                                    .rounded_full()
+                                                    .bg(cx.theme().primary)
+                                                    .text_color(cx.theme().primary_foreground)
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(label),
+                                            )
+                                        }),
                                 )
                                 .when(timeline_enabled, |view| view.child(detail_view_toggle)),
                         )
@@ -5438,7 +5641,7 @@ impl YesSessions {
                                                 )
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.unread_message_count = 0;
+                                                this.set_active_unread(0);
                                                 this.conversation_state.update(cx, |state, cx| {
                                                     state.scroll_to_end(cx)
                                                 });
@@ -6661,7 +6864,7 @@ impl Render for YesSessions {
             )
             .on_action(
                 cx.listener(|this, _: &crate::commands::ScrollSessionToBottom, _, cx| {
-                    this.unread_message_count = 0;
+                    this.set_active_unread(0);
                     this.conversation_state
                         .update(cx, |state, cx| state.scroll_to_end(cx));
                     cx.notify();
@@ -6864,12 +7067,13 @@ impl Render for YesSessions {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf};
+    use std::{collections::HashMap, fs, path::PathBuf};
 
     use super::{
-        ancestor_session_ids, detail_source_signature, directory_group_labels, format_count,
-        mermaid_sources_changed, navigator_preview, navigator_window, selection_after_refresh,
-        session_directory_group_key, sidebar_session_title, unread_after_refresh,
+        accumulate_session_unread, ancestor_session_ids, detail_source_signature,
+        directory_group_labels, format_count, mermaid_sources_changed, navigator_preview,
+        navigator_window, selection_after_refresh, session_directory_group_key,
+        session_unread_total, sidebar_session_title, unread_after_refresh,
         update_conversation_scroll,
     };
     use yes_core::{AppType, MessageType, Session, SessionMessage, model::SessionKind};
@@ -8271,9 +8475,11 @@ mod tests {
         let button = visual.debug_bounds("conversation-jump-latest").unwrap();
         assert!(button.size.width > px(80.));
         assert_eq!(app.read_with(cx, |app, _| app.unread_message_count), 3);
+        assert!(visual.debug_bounds("session-detail-unread").is_some());
         visual.simulate_click(button.center(), Default::default());
         cx.run_until_parked();
         assert_eq!(app.read_with(cx, |app, _| app.unread_message_count), 0);
+        assert!(visual.debug_bounds("session-detail-unread").is_none());
         assert!(visual.debug_bounds("conversation-end").is_some());
     }
 
@@ -8348,6 +8554,46 @@ mod tests {
         assert_eq!(unread_after_refresh(5, 15, 15, true), 5);
         assert_eq!(unread_after_refresh(5, 15, 10, true), 5);
         assert_eq!(unread_after_refresh(5, 15, 16, false), 0);
+    }
+
+    #[test]
+    fn session_unread_tracks_each_sessions_message_growth() {
+        let mut first = session("a", None);
+        first.message_count = 10;
+        let mut second = session("b", None);
+        second.message_count = 4;
+        let baseline = vec![first.clone(), second.clone()];
+        let mut unread = HashMap::new();
+
+        let mut round1 = baseline.clone();
+        round1[0].message_count = 13;
+        let mut brand_new = session("c", None);
+        brand_new.message_count = 7;
+        round1.push(brand_new);
+        accumulate_session_unread(&baseline, &round1, &mut unread, None);
+        assert_eq!(unread.get("a"), Some(&3));
+        assert_eq!(unread.get("b"), None);
+        assert_eq!(unread.get("c"), Some(&7));
+        assert_eq!(session_unread_total(&unread), 10);
+
+        let mut round2 = round1.clone();
+        round2[0].message_count = 15;
+        round2[1].message_count = 6;
+        accumulate_session_unread(&round1, &round2, &mut unread, None);
+        assert_eq!(unread.get("a"), Some(&5));
+        assert_eq!(unread.get("b"), Some(&2));
+        assert_eq!(session_unread_total(&unread), 14);
+
+        let mut round3 = round2.clone();
+        round3[0].message_count = 16;
+        accumulate_session_unread(&round2, &round3, &mut unread, Some("a"));
+        assert_eq!(unread.get("a"), Some(&5));
+
+        accumulate_session_unread(&round3, &round3[..1], &mut unread, None);
+        assert_eq!(unread.get("a"), Some(&5));
+        assert_eq!(unread.get("b"), None);
+        assert_eq!(unread.get("c"), None);
+        assert_eq!(session_unread_total(&unread), 5);
     }
 
     fn session(id: &str, parent_session_id: Option<&str>) -> Session {
@@ -9464,8 +9710,14 @@ mod tests {
             app.selected_app = AppType::Claude;
             quiesce_session_loads(app);
             let a_id = app.active_tab_id;
-            app.sessions = std::sync::Arc::new(vec![session("a", None)]);
+            let session_a = session("a", None);
+            app.sessions = std::sync::Arc::new(vec![session_a.clone()]);
             app.selected_session_id = Some("a".into());
+            app.detail = Some(std::sync::Arc::new(yes_core::SessionDetail {
+                subtree_usage: None,
+                session: session_a,
+                messages: Vec::new(),
+            }));
             app.expanded_messages = HashSet::from([1]);
             app.user_context_expanded = HashSet::from([2]);
             app.claude_xml_expanded.insert((0, 1), true);
@@ -9474,7 +9726,7 @@ mod tests {
             app.timeline_collapsed.insert("a-step".into());
             app.session_view_mode = super::SessionViewMode::Directory;
             app.detail_view = super::SessionDetailView::Timeline;
-            app.unread_message_count = 2;
+            app.set_active_unread(2);
             app.stats_hovered = true;
 
             app.open_tab(AppType::CodeBuddy, cx);
@@ -9498,7 +9750,7 @@ mod tests {
             app.group_visible_counts.insert("b-group".into(), 6);
             app.timeline_collapsed.insert("b-step".into());
             app.session_view_mode = super::SessionViewMode::Directory;
-            app.unread_message_count = 5;
+            app.set_active_unread(5);
             app.stats_hovered = true;
 
             app.switch_to_tab(a_id, cx);
@@ -9514,7 +9766,7 @@ mod tests {
             assert_eq!(app.timeline_collapsed, HashSet::from(["a-step".into()]));
             assert_eq!(app.session_view_mode, super::SessionViewMode::Directory);
             assert_eq!(app.detail_view, super::SessionDetailView::Timeline);
-            assert_eq!(app.unread_message_count, 0);
+            assert_eq!(app.unread_message_count, 2);
             assert!(app.stats_hovered);
             let b_tab = app.inactive_tabs.get(&b_id).unwrap();
             assert_eq!(b_tab.sessions[0].id, "b");
@@ -9522,6 +9774,7 @@ mod tests {
             assert_eq!(b_tab.expanded_messages, HashSet::from([3]));
             assert_eq!(b_tab.group_visible_counts.get("b-group"), Some(&6));
             assert_eq!(b_tab.unread_message_count, 5);
+            assert_eq!(b_tab.session_unread.get("b"), Some(&5));
             assert!(b_tab.stats_hovered);
 
             app.switch_to_tab(b_id, cx);
@@ -9537,6 +9790,72 @@ mod tests {
             assert_eq!(a_tab.selected_session_id.as_deref(), Some("a"));
             assert_eq!(a_tab.expanded_messages, HashSet::from([1]));
             assert!(a_tab.stats_hovered);
+        });
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[gpui_kit::test]
+    fn inactive_tab_tracks_and_restores_per_session_unread(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{px, size};
+        use yes_core::SettingsStore as CoreSettingsStore;
+
+        let root = tab_test_root("tabs-session-unread");
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(1200.), px(900.)), super::YesSessions::new);
+        let app = window.root(cx).unwrap();
+        app.update(cx, |app, cx| {
+            app.settings_store = CoreSettingsStore::new(root.join("settings.json"));
+            app.settings = yes_core::AppSettings::default();
+            app.selected_app = AppType::Claude;
+            quiesce_session_loads(app);
+            let a_id = app.active_tab_id;
+            app.sessions = std::sync::Arc::new(vec![session("a", None)]);
+            app.selected_session_id = Some("a".into());
+            app.set_active_unread(1);
+
+            app.open_tab(AppType::CodeBuddy, cx);
+            quiesce_session_loads(app);
+            let b_id = app.active_tab_id;
+            let mut first = session("b1", None);
+            first.message_count = 4;
+            let mut second = session("b2", None);
+            second.message_count = 2;
+            app.sessions = std::sync::Arc::new(vec![first.clone(), second.clone()]);
+            app.selected_session_id = Some("b1".into());
+            app.conversation_state.update(cx, |state, cx| {
+                state.reset(10, cx);
+                state.scroll_to_item(2, cx);
+            });
+
+            app.switch_to_tab(a_id, cx);
+            let generation = app.inactive_tabs.get(&b_id).unwrap().sessions_generation;
+            let mut first_next = first.clone();
+            first_next.message_count = 6;
+            let mut second_next = second.clone();
+            second_next.message_count = 5;
+            app.handle_sessions_refresh_result(
+                b_id,
+                generation,
+                Ok(vec![first_next, second_next]),
+                cx,
+            );
+            let b_tab = app.inactive_tabs.get(&b_id).unwrap();
+            assert_eq!(b_tab.session_unread.get("b1"), Some(&2));
+            assert_eq!(b_tab.session_unread.get("b2"), Some(&3));
+            assert_eq!(b_tab.unread_message_count, 5);
+
+            app.switch_to_tab(b_id, cx);
+            assert_eq!(app.unread_message_count, 2);
+            assert_eq!(app.session_unread.get("b1"), Some(&2));
+            assert_eq!(app.session_unread.get("b2"), Some(&3));
+            assert!(app.pending_unread_reveal);
+
+            app.select_session("b2".into(), cx);
+            assert!(!app.session_unread.contains_key("b2"));
+            assert_eq!(app.session_unread.get("b1"), Some(&2));
+            assert!(app.pending_unread_reveal);
+            app.sessions_generation += 1;
+            app.detail_generation += 1;
         });
         let _ = fs::remove_dir_all(root);
     }
